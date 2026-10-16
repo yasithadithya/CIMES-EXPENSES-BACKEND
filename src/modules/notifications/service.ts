@@ -53,25 +53,66 @@ export async function notify(userIds: string[], payload: NotificationPayload, ch
   }
 }
 
-async function sendPush(userIds: string[], payload: NotificationPayload): Promise<void> {
-  if (!pushEnabled) return;
+export interface PushResult {
+  subscriptionId: string;
+  ok: boolean;
+  /** HTTP status from the push service (e.g. 403 = VAPID key mismatch, 410 = expired). */
+  statusCode?: number;
+  message?: string;
+}
+
+async function sendPush(userIds: string[], payload: NotificationPayload): Promise<PushResult[]> {
+  if (!pushEnabled) return [];
   const subs = await prisma.pushSubscription.findMany({ where: { userId: { in: userIds } } });
+  if (subs.length === 0) {
+    logger.info({ userIds, type: payload.type }, 'Web push skipped: no subscriptions');
+    return [];
+  }
   const message = JSON.stringify({ title: payload.title, body: payload.body, url: payload.link ?? '/', tag: payload.type });
-  await Promise.allSettled(
-    subs.map(async (s) => {
+  const results = await Promise.all(
+    subs.map(async (s): Promise<PushResult> => {
       try {
-        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, message, { TTL: 24 * 3600 });
+        // High urgency so Android delivers promptly even when the phone is idle (Doze).
+        await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, message, { TTL: 24 * 3600, urgency: 'high' });
+        return { subscriptionId: s.id, ok: true };
       } catch (err) {
-        const status = (err as { statusCode?: number }).statusCode;
-        if (status === 404 || status === 410) {
+        const e = err as { statusCode?: number; body?: string; message?: string };
+        const msg = (e.body || e.message || 'Unknown error').slice(0, 300);
+        if (e.statusCode === 404 || e.statusCode === 410) {
           await prisma.pushSubscription.deleteMany({ where: { id: s.id } });
           logger.info({ subscriptionId: s.id }, 'Pruned expired push subscription');
         } else {
-          logger.warn({ err, subscriptionId: s.id }, 'Web push failed');
+          logger.warn({ subscriptionId: s.id, statusCode: e.statusCode, body: msg }, 'Web push failed');
         }
+        return { subscriptionId: s.id, ok: false, statusCode: e.statusCode, message: msg };
       }
     }),
   );
+  return results;
+}
+
+/** Delivery diagnostics for the caller's own devices. */
+export async function pushStatus(userId: string) {
+  const subscriptions = await prisma.pushSubscription.count({ where: { userId } });
+  return { serverEnabled: pushEnabled, publicKey: vapidPublicKey, subscriptions };
+}
+
+/** Sends a test push to the caller's own devices and reports per-device results. */
+export async function sendTestPush(userId: string, endpoint?: string) {
+  // Look the device up before sending: an expired subscription is pruned during the send.
+  const own = endpoint ? await prisma.pushSubscription.findUnique({ where: { endpoint }, select: { userId: true } }) : null;
+  const results = await sendPush([userId], {
+    type: 'push.test',
+    title: 'CIMES test notification',
+    body: 'Notifications are working on this device.',
+    link: '/m/notifications',
+  });
+  return {
+    serverEnabled: pushEnabled,
+    sent: results.filter((r) => r.ok).length,
+    failed: results.filter((r) => !r.ok).map((r) => ({ statusCode: r.statusCode ?? null, message: r.message ?? '' })),
+    thisDeviceRegistered: !!own && own.userId === userId,
+  };
 }
 
 async function sendEmails(users: { email: string; fullName: string }[], payload: NotificationPayload): Promise<void> {

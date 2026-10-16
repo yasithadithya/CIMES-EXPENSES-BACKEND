@@ -1,6 +1,17 @@
+import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { createModuleRouter, idParams, ok, paginated, paginationQuery, queryBoolean } from '../../core/http';
 import * as n from './service';
+
+const testLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 5,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  handler: (_req, res) => {
+    res.status(429).json({ error: { code: 'TOO_MANY_REQUESTS', message: 'Too many test notifications. Please wait a minute.' } });
+  },
+});
 
 const m = createModuleRouter('/notifications', 'Notifications');
 
@@ -103,6 +114,32 @@ p.route({
     await n.unsubscribe(auth.user.id, body.endpoint);
     ok(res, { success: true as const });
   },
+});
+
+p.route({
+  method: 'get',
+  path: '/status',
+  summary: "Web push diagnostics for the caller's devices",
+  access: 'authenticated',
+  response: z.object({ serverEnabled: z.boolean(), publicKey: z.string().nullable(), subscriptions: z.number().int() }),
+  handler: async ({ res, auth }) => ok(res, await n.pushStatus(auth.user.id)),
+});
+
+p.route({
+  method: 'post',
+  path: '/test',
+  summary: "Send a test push to the caller's own devices",
+  access: 'authenticated',
+  before: [testLimiter],
+  body: z.object({ endpoint: z.string().url().max(1000).optional() }),
+  response: z.object({
+    serverEnabled: z.boolean(),
+    sent: z.number().int(),
+    failed: z.array(z.object({ statusCode: z.number().int().nullable(), message: z.string() })),
+    thisDeviceRegistered: z.boolean(),
+  }),
+  status: 200,
+  handler: async ({ res, body, auth }) => ok(res, await n.sendTestPush(auth.user.id, body.endpoint)),
 });
 
 export const pushRoutes = p;
