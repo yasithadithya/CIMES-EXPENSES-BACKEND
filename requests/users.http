@@ -1,0 +1,81 @@
+@baseUrl = http://localhost:4000/api/v1
+
+# @name login
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "admin", "password": "Admin12345" }
+
+###
+@token = {{login.response.body.data.accessToken}}
+
+### List users (search, filter, sort)
+GET {{baseUrl}}/users?search=&isActive=true&sort=fullName:asc&page=1&pageSize=20
+Authorization: Bearer {{token}}
+
+### Roles (to get role IDs)
+# @name roles
+GET {{baseUrl}}/roles
+Authorization: Bearer {{token}}
+
+### Create user with a temporary password
+# @name createUser
+POST {{baseUrl}}/users
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "username": "kamal",
+  "email": "kamal@example.com",
+  "fullName": "Kamal Perera",
+  "phone": "+94 77 123 4567",
+  "roleIds": ["{{roles.response.body.data[4].id}}"],
+  "passwordMode": "TEMP_PASSWORD",
+  "temporaryPassword": "Temp12345"
+}
+
+### Create user with an emailed set-password link
+POST {{baseUrl}}/users
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "username": "nimal", "email": "nimal@example.com", "fullName": "Nimal Silva", "roleIds": [], "passwordMode": "EMAIL_LINK" }
+
+### Update user
+PATCH {{baseUrl}}/users/{{createUser.response.body.data.id}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "fullName": "Kamal Perera (Workshop)" }
+
+### Assign roles
+PUT {{baseUrl}}/users/{{createUser.response.body.data.id}}/roles
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "roleIds": ["{{roles.response.body.data[4].id}}", "{{roles.response.body.data[3].id}}"] }
+
+### Deactivate
+POST {{baseUrl}}/users/{{createUser.response.body.data.id}}/active
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "isActive": false }
+
+### Admin reset password (temp password)
+POST {{baseUrl}}/users/{{createUser.response.body.data.id}}/reset-password
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "mode": "TEMP_PASSWORD", "temporaryPassword": "Reset12345" }
+
+### ❌ Validation failure: TEMP_PASSWORD without password
+POST {{baseUrl}}/users
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "username": "x1", "email": "bad", "fullName": "X", "passwordMode": "TEMP_PASSWORD" }
+
+### ❌ Permission failure: log in as a Staff user and call this with their token -> 403
+GET {{baseUrl}}/users
+Authorization: Bearer paste-staff-token

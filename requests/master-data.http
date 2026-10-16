@@ -1,0 +1,79 @@
+@baseUrl = http://localhost:4000/api/v1
+
+# @name login
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "admin", "password": "Admin12345" }
+
+###
+@token = {{login.response.body.data.accessToken}}
+
+### Projects
+GET {{baseUrl}}/projects?isActive=true
+Authorization: Bearer {{token}}
+
+### Create project
+# @name project
+POST {{baseUrl}}/projects
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "code": "MV-SEA-2026", "name": "MV Sea Pearl hull repair", "client": "Sea Pearl Shipping" }
+
+### Update project
+PATCH {{baseUrl}}/projects/{{project.response.body.data.id}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "name": "MV Sea Pearl hull & propeller repair" }
+
+### Deactivate project (stays visible on historical expenses)
+POST {{baseUrl}}/projects/{{project.response.body.data.id}}/active
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "isActive": false }
+
+### Category tree
+GET {{baseUrl}}/categories?isActive=true
+Authorization: Bearer {{token}}
+
+### Create a sub-category (parentId = the "Project Expenses" id from the tree)
+POST {{baseUrl}}/categories
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "code": "PRJ-SUB", "name": "Sub-contractors", "parentId": "paste-PRJ-category-id", "appliesTo": "PROJECT", "sortOrder": 60 }
+
+### Company settings
+GET {{baseUrl}}/settings/company
+Authorization: Bearer {{token}}
+
+### Update company settings
+PUT {{baseUrl}}/settings/company
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "name": "CIMES (PVT) LTD", "address": "Colombo 15", "phone": "+94 11 000 0000", "email": "accounts@example.com", "logoUrl": "", "defaultCurrency": "LKR" }
+
+### ❌ Validation failure: invalid project code
+POST {{baseUrl}}/projects
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "code": "bad code!", "name": "x" }
+
+### Staff login (demo user from `npm run db:seed:demo`)
+# @name staff
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "demo.staff", "password": "paste-SEED_DEMO_PASSWORD" }
+
+### ❌ Permission failure: staff cannot create projects -> 403
+POST {{baseUrl}}/projects
+Authorization: Bearer {{staff.response.body.data.accessToken}}
+Content-Type: application/json
+
+{ "code": "NOPE", "name": "Nope project" }

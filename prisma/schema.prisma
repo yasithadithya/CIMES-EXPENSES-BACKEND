@@ -1,0 +1,421 @@
+// CIMES backend schema (modular monolith).
+// Core models (users, RBAC, audit, files, notifications, settings) must not depend on expense models.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ───────────────────────────── Core: auth ─────────────────────────────
+
+model User {
+  id                 String    @id @default(uuid()) @db.Uuid
+  username           String    @unique
+  email              String    @unique
+  fullName           String
+  phone              String?
+  passwordHash       String
+  isActive           Boolean   @default(true)
+  mustChangePassword Boolean   @default(false)
+  failedLoginCount   Int       @default(0)
+  lockedUntil        DateTime?
+  lastLoginAt        DateTime?
+  tokenVersion       Int       @default(0)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  roles               UserRole[]
+  refreshTokens       RefreshToken[]
+  passwordResetTokens PasswordResetToken[]
+  notifications       Notification[]
+  pushSubscriptions   PushSubscription[]
+}
+
+model RefreshToken {
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String    @db.Uuid
+  tokenHash    String    @unique
+  familyId     String    @db.Uuid
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  replacedById String?   @db.Uuid
+  userAgent    String?
+  ip           String?
+  createdAt    DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([familyId])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+}
+
+// ───────────────────────────── Core: RBAC ─────────────────────────────
+
+model Permission {
+  key       String   @id
+  label     String
+  group     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  roles RolePermission[]
+}
+
+model Role {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String   @unique
+  description String?
+  isSystem    Boolean  @default(false)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  permissions RolePermission[]
+  users       UserRole[]
+}
+
+model RolePermission {
+  roleId        String @db.Uuid
+  permissionKey String
+
+  role       Role       @relation(fields: [roleId], references: [id])
+  permission Permission @relation(fields: [permissionKey], references: [key])
+
+  @@id([roleId, permissionKey])
+}
+
+model UserRole {
+  userId    String   @db.Uuid
+  roleId    String   @db.Uuid
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+  role Role @relation(fields: [roleId], references: [id])
+
+  @@id([userId, roleId])
+  @@index([roleId])
+}
+
+// ───────────────────────────── Core: audit ─────────────────────────────
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  actorId    String?  @db.Uuid
+  action     String
+  entityType String
+  entityId   String?
+  before     Json?
+  after      Json?
+  comment    String?
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@index([actorId])
+  @@index([action])
+}
+
+// ───────────────────────────── Core: files ─────────────────────────────
+
+enum FileKind {
+  RECEIPT
+  PRODUCT_PHOTO
+  PAYMENT_SLIP
+  OTHER
+}
+
+enum FileStatus {
+  PENDING
+  READY
+}
+
+model File {
+  id           String     @id @default(uuid()) @db.Uuid
+  key          String     @unique
+  originalName String
+  mimeType     String
+  size         Int
+  kind         FileKind
+  ownerType    String
+  ownerId      String?    @db.Uuid
+  uploadedById String     @db.Uuid
+  status       FileStatus @default(PENDING)
+  createdAt    DateTime   @default(now())
+
+  @@index([ownerType, ownerId])
+  @@index([uploadedById])
+}
+
+// ───────────────────────────── Core: settings ─────────────────────────────
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// ───────────────────────────── Core: notifications ─────────────────────────────
+
+model Notification {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  type      String
+  title     String
+  body      String
+  link      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, readAt])
+  @@index([userId, createdAt])
+}
+
+model PushSubscription {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+}
+
+// ───────────────────────────── Expense module ─────────────────────────────
+
+enum RequestType {
+  ADVANCE
+  REIMBURSEMENT
+}
+
+enum ExpenseScope {
+  PROJECT
+  GENERAL
+}
+
+enum CategoryAppliesTo {
+  PROJECT
+  GENERAL
+  BOTH
+}
+
+enum RuleRequestType {
+  ADVANCE
+  REIMBURSEMENT
+  ANY
+}
+
+enum RuleScope {
+  PROJECT
+  GENERAL
+  ANY
+}
+
+enum ExpenseStatus {
+  DRAFT
+  PENDING_APPROVAL
+  RETURNED
+  APPROVED
+  PAID
+  REJECTED
+  CANCELLED
+}
+
+enum ApproverType {
+  ROLE
+  USER
+}
+
+enum ApprovalStepStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  RETURNED
+  SKIPPED
+}
+
+model Project {
+  id        String   @id @default(uuid()) @db.Uuid
+  code      String   @unique
+  name      String
+  client    String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  expenses Expense[]
+}
+
+model ExpenseCategory {
+  id        String            @id @default(uuid()) @db.Uuid
+  code      String            @unique
+  name      String
+  parentId  String?           @db.Uuid
+  appliesTo CategoryAppliesTo @default(BOTH)
+  isActive  Boolean           @default(true)
+  sortOrder Int               @default(0)
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+
+  parent           ExpenseCategory?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children         ExpenseCategory[] @relation("CategoryTree")
+  expenses         Expense[]
+  approvalRules    ApprovalRule[]
+  referenceFormats ReferenceFormat[]
+
+  @@index([parentId])
+}
+
+model Expense {
+  id             String        @id @default(uuid()) @db.Uuid
+  requestType    RequestType
+  scope          ExpenseScope
+  projectId      String?       @db.Uuid
+  categoryId     String        @db.Uuid
+  expenseDate    DateTime      @db.Date
+  amount         Decimal       @db.Decimal(14, 2)
+  currency       String        @default("LKR")
+  description    String
+  payeeName      String
+  payeeDetails   String?
+  status         ExpenseStatus @default(DRAFT)
+  submittedById  String        @db.Uuid
+  submittedAt    DateTime?
+  referenceNo    String?       @unique
+  approvalRuleId String?       @db.Uuid
+  currentCycle   Int           @default(0)
+  /// Level currently awaiting action (null unless PENDING_APPROVAL)
+  currentLevel   Int?
+  approvedAt     DateTime?
+  paidAt         DateTime?
+  cancelledAt    DateTime?
+  cancelReason   String?
+  version        Int           @default(0)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  project  Project?              @relation(fields: [projectId], references: [id])
+  category ExpenseCategory       @relation(fields: [categoryId], references: [id])
+  steps    ExpenseApprovalStep[]
+  payment  Payment?
+
+  @@index([status])
+  @@index([submittedById, createdAt])
+  @@index([projectId])
+  @@index([categoryId])
+}
+
+model ApprovalRule {
+  id          String          @id @default(uuid()) @db.Uuid
+  name        String
+  requestType RuleRequestType @default(ANY)
+  scope       RuleScope       @default(ANY)
+  categoryId  String?         @db.Uuid
+  minAmount   Decimal         @default(0) @db.Decimal(14, 2)
+  maxAmount   Decimal?        @db.Decimal(14, 2)
+  priority    Int             @default(0)
+  isActive    Boolean         @default(true)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  category ExpenseCategory?    @relation(fields: [categoryId], references: [id])
+  levels   ApprovalRuleLevel[]
+}
+
+model ApprovalRuleLevel {
+  id           String       @id @default(uuid()) @db.Uuid
+  ruleId       String       @db.Uuid
+  levelNo      Int
+  approverType ApproverType
+  roleId       String?      @db.Uuid
+  userId       String?      @db.Uuid
+  label        String
+
+  rule ApprovalRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+
+  @@unique([ruleId, levelNo])
+}
+
+model ExpenseApprovalStep {
+  id           String             @id @default(uuid()) @db.Uuid
+  expenseId    String             @db.Uuid
+  cycle        Int
+  levelNo      Int
+  label        String
+  approverType ApproverType
+  roleId       String?            @db.Uuid
+  userId       String?            @db.Uuid
+  status       ApprovalStepStatus @default(PENDING)
+  actedById    String?            @db.Uuid
+  actedAt      DateTime?
+  comment      String?
+  createdAt    DateTime           @default(now())
+
+  expense Expense @relation(fields: [expenseId], references: [id])
+
+  @@unique([expenseId, cycle, levelNo])
+  @@index([expenseId, cycle, levelNo])
+  @@index([status])
+}
+
+model ReferenceFormat {
+  id          String        @id @default(uuid()) @db.Uuid
+  name        String
+  template    String
+  requestType RequestType?
+  scope       ExpenseScope?
+  categoryId  String?       @db.Uuid
+  priority    Int           @default(0)
+  isActive    Boolean       @default(true)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  category ExpenseCategory? @relation(fields: [categoryId], references: [id])
+}
+
+model ReferenceSequence {
+  scopeKey  String   @id
+  lastValue Int
+  updatedAt DateTime @default(now()) @updatedAt
+}
+
+model Payment {
+  id           String   @id @default(uuid()) @db.Uuid
+  expenseId    String   @unique @db.Uuid
+  paidAt       DateTime
+  bankName     String
+  accountRef   String?
+  slipOrTxnNo  String
+  amount       Decimal  @db.Decimal(14, 2)
+  slipFileId   String?  @db.Uuid
+  recordedById String   @db.Uuid
+  createdAt    DateTime @default(now())
+
+  expense Expense @relation(fields: [expenseId], references: [id])
+}

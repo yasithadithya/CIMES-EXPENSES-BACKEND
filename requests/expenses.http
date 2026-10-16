@@ -1,0 +1,114 @@
+@baseUrl = http://localhost:4000/api/v1
+
+### Staff login (demo user from `npm run db:seed:demo`; password = SEED_DEMO_PASSWORD in .env)
+# @name staff
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "demo.staff", "password": "paste-SEED_DEMO_PASSWORD" }
+
+###
+@staffToken = {{staff.response.body.data.accessToken}}
+
+### ---------------- Files (receipts) ----------------
+### 1) Presign. Then PUT the bytes to data.upload.url with the same Content-Type header.
+# @name presign
+POST {{baseUrl}}/files/presign
+Authorization: Bearer {{staffToken}}
+Content-Type: application/json
+
+{ "originalName": "receipt.jpg", "mimeType": "image/jpeg", "size": 123456, "kind": "RECEIPT", "ownerType": "EXPENSE" }
+
+### 2) Confirm (verifies size/type on storage → READY)
+POST {{baseUrl}}/files/{{presign.response.body.data.file.id}}/confirm
+Authorization: Bearer {{staffToken}}
+
+### 3) Short-lived download URL (only if you can view the owning expense)
+GET {{baseUrl}}/files/{{presign.response.body.data.file.id}}/url
+Authorization: Bearer {{staffToken}}
+
+### ---------------- Expenses ----------------
+### Categories (pick a leaf categoryId)
+GET {{baseUrl}}/categories?isActive=true
+Authorization: Bearer {{staffToken}}
+
+### Create a draft (add "submit": true to submit immediately)
+# @name draft
+POST {{baseUrl}}/expenses
+Authorization: Bearer {{staffToken}}
+Content-Type: application/json
+
+{
+  "requestType": "REIMBURSEMENT",
+  "scope": "GENERAL",
+  "projectId": null,
+  "categoryId": "paste-OFC-category-id",
+  "expenseDate": "2026-10-15",
+  "amount": "12500.00",
+  "description": "Printer toner and paper",
+  "payeeName": "Lanka Stationers",
+  "fileIds": []
+}
+
+### Edit the draft (send the current version)
+# @name edited
+PUT {{baseUrl}}/expenses/{{draft.response.body.data.id}}
+Authorization: Bearer {{staffToken}}
+Content-Type: application/json
+
+{
+  "version": {{draft.response.body.data.version}},
+  "requestType": "REIMBURSEMENT",
+  "scope": "GENERAL",
+  "projectId": null,
+  "categoryId": "{{draft.response.body.data.category.id}}",
+  "expenseDate": "2026-10-15",
+  "amount": "13000.00",
+  "description": "Printer toner, paper and staples",
+  "payeeName": "Lanka Stationers",
+  "fileIds": []
+}
+
+### Submit for approval
+POST {{baseUrl}}/expenses/{{draft.response.body.data.id}}/submit
+Authorization: Bearer {{staffToken}}
+Content-Type: application/json
+
+{ "version": {{edited.response.body.data.version}} }
+
+### Get one (steps, attachments, timeline, can.*)
+GET {{baseUrl}}/expenses/{{draft.response.body.data.id}}
+Authorization: Bearer {{staffToken}}
+
+### My expenses (status filter accepts a comma list)
+GET {{baseUrl}}/expenses/mine?status=DRAFT,RETURNED,PENDING_APPROVAL&page=1&pageSize=20
+Authorization: Bearer {{staffToken}}
+
+### My summary by status
+GET {{baseUrl}}/expenses/mine/summary
+Authorization: Bearer {{staffToken}}
+
+### Withdraw a draft / returned expense (→ CANCELLED; nothing is deleted)
+POST {{baseUrl}}/expenses/paste-expense-id/withdraw
+Authorization: Bearer {{staffToken}}
+Content-Type: application/json
+
+{ "version": 0 }
+
+### ❌ Validation failure: project expense without project, bad date and amount
+POST {{baseUrl}}/expenses
+Authorization: Bearer {{staffToken}}
+Content-Type: application/json
+
+{ "requestType": "ADVANCE", "scope": "PROJECT", "categoryId": "00000000-0000-0000-0000-000000000000", "expenseDate": "2026-13-01", "amount": "-5", "description": "x", "payeeName": "y" }
+
+### ❌ Validation failure: unsupported upload type
+POST {{baseUrl}}/files/presign
+Authorization: Bearer {{staffToken}}
+Content-Type: application/json
+
+{ "originalName": "tool.exe", "mimeType": "application/x-msdownload", "size": 10, "kind": "RECEIPT", "ownerType": "EXPENSE" }
+
+### ❌ Permission failure: staff cannot list all expenses -> 403
+GET {{baseUrl}}/expenses
+Authorization: Bearer {{staffToken}}

@@ -1,0 +1,61 @@
+@baseUrl = http://localhost:4000/api/v1
+
+# @name login
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "admin", "password": "Admin12345" }
+
+###
+@token = {{login.response.body.data.accessToken}}
+
+### Permission registry (grouped)
+GET {{baseUrl}}/permissions
+Authorization: Bearer {{token}}
+
+### List roles
+GET {{baseUrl}}/roles
+Authorization: Bearer {{token}}
+
+### Create role
+# @name createRole
+POST {{baseUrl}}/roles
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "name": "Site Supervisor", "description": "Approves project expenses", "permissionKeys": ["expense.approve", "expense.view.own"] }
+
+### Update role
+PATCH {{baseUrl}}/roles/{{createRole.response.body.data.id}}
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "description": "Approves project expenses on site" }
+
+### Set permissions (replaces)
+PUT {{baseUrl}}/roles/{{createRole.response.body.data.id}}/permissions
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "permissionKeys": ["expense.approve", "expense.view.own", "expense.create"] }
+
+### Deactivate role
+POST {{baseUrl}}/roles/{{createRole.response.body.data.id}}/active
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "isActive": false }
+
+### ❌ Validation failure: unknown permission key
+POST {{baseUrl}}/roles
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "name": "Bad", "permissionKeys": ["not.a.permission"] }
+
+### ❌ Permission failure (use a Staff token) -> 403
+POST {{baseUrl}}/roles
+Authorization: Bearer paste-staff-token
+Content-Type: application/json
+
+{ "name": "Nope" }

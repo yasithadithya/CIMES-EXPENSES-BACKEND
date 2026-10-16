@@ -1,0 +1,22 @@
+@baseUrl = http://localhost:4000/api/v1
+
+# @name login
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "admin", "password": "Admin12345" }
+
+###
+@token = {{login.response.body.data.accessToken}}
+
+### Audit log (filters: entityType, entityId, actorId, action prefix, from, to)
+GET {{baseUrl}}/audit?entityType=User&action=user.&page=1&pageSize=50
+Authorization: Bearer {{token}}
+
+### ❌ Validation failure: bad actorId
+GET {{baseUrl}}/audit?actorId=not-a-uuid
+Authorization: Bearer {{token}}
+
+### ❌ Permission failure (Staff token) -> 403
+GET {{baseUrl}}/audit
+Authorization: Bearer paste-staff-token

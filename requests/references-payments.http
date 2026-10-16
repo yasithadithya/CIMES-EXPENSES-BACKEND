@@ -1,0 +1,83 @@
+@baseUrl = http://localhost:4000/api/v1
+
+# @name login
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "admin", "password": "Admin12345" }
+
+###
+@token = {{login.response.body.data.accessToken}}
+
+### ---------------- Reference formats ----------------
+GET {{baseUrl}}/reference-formats
+Authorization: Bearer {{token}}
+
+### Live preview
+POST {{baseUrl}}/reference-formats/preview
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "template": "{PRJ}/{TYPE}/{YY}/{SEQ:4}", "requestType": "ADVANCE", "scope": "PROJECT" }
+
+### Create a format for project advances
+POST {{baseUrl}}/reference-formats
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "name": "Project advances", "template": "CIMES/ADV/{YY}/{SEQ:5}", "requestType": "ADVANCE", "scope": "PROJECT", "categoryId": null, "priority": 0, "isActive": true }
+
+### ❌ Validation failure: {SEQ} twice
+POST {{baseUrl}}/reference-formats
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "name": "Bad", "template": "X/{SEQ:3}/{SEQ:3}" }
+
+### ---------------- Payments ----------------
+# @name finance
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "demo.finance", "password": "paste-SEED_DEMO_PASSWORD" }
+
+###
+@finToken = {{finance.response.body.data.accessToken}}
+
+### Awaiting payment (approved, unpaid; oldest first)
+# @name awaiting
+GET {{baseUrl}}/expenses/awaiting-payment
+Authorization: Bearer {{finToken}}
+
+### Record payment (amount must equal the approved amount)
+POST {{baseUrl}}/expenses/{{awaiting.response.body.data[0].id}}/payment
+Authorization: Bearer {{finToken}}
+Content-Type: application/json
+
+{
+  "version": {{awaiting.response.body.data[0].version}},
+  "paidAt": "2026-10-16T10:00:00+05:30",
+  "bankName": "Commercial Bank",
+  "accountRef": "Current a/c 1234",
+  "slipOrTxnNo": "TXN-778812",
+  "amount": "{{awaiting.response.body.data[0].amount}}",
+  "slipFileId": null
+}
+
+### Cancel an approved, unpaid expense (keeps its reference number)
+POST {{baseUrl}}/expenses/paste-expense-id/cancel
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "version": 2, "reason": "Duplicate request" }
+
+### ❌ Validation failure: payment amount differs
+POST {{baseUrl}}/expenses/{{awaiting.response.body.data[0].id}}/payment
+Authorization: Bearer {{finToken}}
+Content-Type: application/json
+
+{ "version": {{awaiting.response.body.data[0].version}}, "paidAt": "2026-10-16T10:00:00+05:30", "bankName": "BOC", "slipOrTxnNo": "X1", "amount": "1.00" }
+
+### ❌ Permission failure: finance cannot manage reference formats -> 403
+GET {{baseUrl}}/reference-formats
+Authorization: Bearer {{finToken}}

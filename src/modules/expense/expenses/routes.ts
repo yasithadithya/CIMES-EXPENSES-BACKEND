@@ -1,0 +1,219 @@
+import { z } from 'zod';
+import { createModuleRouter, created, idParams, ok, paginated } from '../../../core/http';
+import { recordPayment } from '../payments/service';
+import { unpaid } from '../reports/service';
+import {
+  actionBody,
+  cancelBody,
+  createExpenseBody,
+  expenseDetailSchema,
+  expenseStatus,
+  expenseSummarySchema,
+  listAllQuery,
+  listMineQuery,
+  requiredCommentBody,
+  updateExpenseBody,
+  versionBody,
+} from './schemas';
+import * as expenses from './service';
+
+const m = createModuleRouter('/expenses', 'Expenses');
+
+m.route({
+  method: 'get',
+  path: '/mine',
+  summary: "List the caller's own expenses",
+  access: { any: ['expense.view.own', 'expense.create'] },
+  query: listMineQuery,
+  response: expenseSummarySchema,
+  paginated: true,
+  handler: async ({ res, query, auth }) => {
+    const { rows, total } = await expenses.list(query, auth.user.id);
+    paginated(res, rows, { page: query.page, pageSize: query.pageSize, total });
+  },
+});
+
+m.route({
+  method: 'get',
+  path: '/mine/summary',
+  summary: "Counts and totals of the caller's own expenses by status",
+  access: { any: ['expense.view.own', 'expense.create'] },
+  response: z.array(z.object({ status: expenseStatus, count: z.number().int(), total: z.string() })),
+  handler: async ({ res, auth }) => ok(res, await expenses.mySummary(auth.user.id)),
+});
+
+m.route({
+  method: 'get',
+  path: '/',
+  summary: 'List all expenses (filters: status, type, scope, project, category, submitter, dates, amounts, q)',
+  access: { all: ['expense.view.all'] },
+  query: listAllQuery,
+  response: expenseSummarySchema,
+  paginated: true,
+  handler: async ({ res, query }) => {
+    const { rows, total } = await expenses.list(query);
+    paginated(res, rows, { page: query.page, pageSize: query.pageSize, total });
+  },
+});
+
+m.route({
+  method: 'get',
+  path: '/awaiting-payment',
+  summary: 'Approved expenses not yet paid (oldest first, with age)',
+  access: { all: ['expense.payment.record'] },
+  query: z.object({ q: z.string().trim().max(100).optional() }),
+  response: z.array(
+    z.object({
+      id: z.string(),
+      referenceNo: z.string().nullable(),
+      approvedAt: z.string().datetime().nullable(),
+      ageDays: z.number(),
+      submittedBy: z.string(),
+      payeeName: z.string(),
+      project: z.string().nullable(),
+      category: z.string(),
+      requestType: z.string(),
+      amount: z.string(),
+      version: z.number(),
+    }),
+  ),
+  handler: async ({ res, query }) => {
+    const rows = await unpaid({ dateBasis: 'approvedAt' });
+    const term = query.q?.toLowerCase();
+    ok(res, term ? rows.filter((r) => `${r.referenceNo ?? ''} ${r.payeeName} ${r.submittedBy}`.toLowerCase().includes(term)) : rows);
+  },
+});
+
+m.route({
+  method: 'get',
+  path: '/:id',
+  summary: 'Get an expense with attachments, approval steps, payment and timeline',
+  access: { any: ['expense.view.own', 'expense.view.all', 'expense.create', 'expense.approve', 'expense.payment.record'] },
+  params: idParams,
+  response: expenseDetailSchema,
+  handler: async ({ res, params, auth }) => ok(res, await expenses.getDetail(auth, params.id)),
+});
+
+m.route({
+  method: 'post',
+  path: '/',
+  summary: 'Create a draft expense (optionally submit immediately)',
+  access: { all: ['expense.create'] },
+  body: createExpenseBody,
+  response: expenseDetailSchema,
+  handler: async ({ res, body, auth }) => created(res, await expenses.create(auth, body)),
+});
+
+m.route({
+  method: 'put',
+  path: '/:id',
+  summary: 'Edit a DRAFT or RETURNED expense (submitter only)',
+  access: { all: ['expense.create'] },
+  params: idParams,
+  body: updateExpenseBody,
+  response: expenseDetailSchema,
+  handler: async ({ res, params, body, auth }) => ok(res, await expenses.update(auth, params.id, body)),
+});
+
+m.route({
+  method: 'post',
+  path: '/:id/submit',
+  summary: 'Submit (or resubmit after RETURNED) for approval',
+  access: { all: ['expense.create'] },
+  params: idParams,
+  body: versionBody,
+  response: expenseDetailSchema,
+  status: 200,
+  handler: async ({ res, params, body, auth }) => ok(res, await expenses.submit(auth, params.id, body.version)),
+});
+
+m.route({
+  method: 'post',
+  path: '/:id/withdraw',
+  summary: 'Withdraw own DRAFT or RETURNED expense (→ CANCELLED)',
+  access: { all: ['expense.create'] },
+  params: idParams,
+  body: versionBody,
+  response: expenseDetailSchema,
+  status: 200,
+  handler: async ({ res, params, body, auth }) => ok(res, await expenses.discard(auth, params.id, body.version)),
+});
+
+m.route({
+  method: 'post',
+  path: '/:id/approve',
+  summary: 'Approve the current level',
+  access: { all: ['expense.approve'] },
+  params: idParams,
+  body: actionBody,
+  response: expenseDetailSchema,
+  status: 200,
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await expenses.approvalAction(auth, params.id, 'approve', body.version, body.comment)),
+});
+
+m.route({
+  method: 'post',
+  path: '/:id/reject',
+  summary: 'Reject (comment required)',
+  access: { all: ['expense.approve'] },
+  params: idParams,
+  body: requiredCommentBody,
+  response: expenseDetailSchema,
+  status: 200,
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await expenses.approvalAction(auth, params.id, 'reject', body.version, body.comment)),
+});
+
+m.route({
+  method: 'post',
+  path: '/:id/return',
+  summary: 'Return to the submitter for changes (comment required)',
+  access: { all: ['expense.approve'] },
+  params: idParams,
+  body: requiredCommentBody,
+  response: expenseDetailSchema,
+  status: 200,
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await expenses.approvalAction(auth, params.id, 'return', body.version, body.comment)),
+});
+
+m.route({
+  method: 'post',
+  path: '/:id/cancel',
+  summary: 'Cancel an APPROVED (unpaid) expense; the reference number is kept',
+  access: { all: ['expense.cancel'] },
+  params: idParams,
+  body: cancelBody,
+  response: expenseDetailSchema,
+  status: 200,
+  handler: async ({ res, params, body, auth }) => ok(res, await expenses.cancelApproved(auth, params.id, body.version, body.reason)),
+});
+
+m.route({
+  method: 'post',
+  path: '/:id/payment',
+  summary: 'Record the payment of an APPROVED expense (→ PAID)',
+  access: { all: ['expense.payment.record'] },
+  params: idParams,
+  body: z.object({
+    version: z.number().int().min(0),
+    paidAt: z.string().datetime({ offset: true }),
+    bankName: z.string().trim().min(2).max(100),
+    accountRef: z.string().trim().max(100).nullable().optional(),
+    slipOrTxnNo: z.string().trim().min(2).max(100),
+    amount: z
+      .union([z.number(), z.string()])
+      .transform((v) => (typeof v === 'number' ? v.toString() : v.trim()))
+      .refine((s) => /^\d{1,12}(\.\d{1,2})?$/.test(s), 'Invalid amount'),
+    slipFileId: z.string().uuid().nullable().optional(),
+  }),
+  response: expenseDetailSchema,
+  status: 200,
+  handler: async ({ res, params, body, auth }) => {
+    await recordPayment(auth, params.id, body);
+    ok(res, await expenses.getDetail(auth, params.id));
+  },
+});
+
+export const expensesRoutes = m;

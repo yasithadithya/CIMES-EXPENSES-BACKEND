@@ -1,0 +1,80 @@
+@baseUrl = http://localhost:4000/api/v1
+
+# @name login
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "admin", "password": "Admin12345" }
+
+###
+@token = {{login.response.body.data.accessToken}}
+
+### ---------------- Reports (add &format=csv for CSV) ----------------
+GET {{baseUrl}}/reports/by-category?from=2026-01-01&to=2026-12-31
+Authorization: Bearer {{token}}
+
+###
+GET {{baseUrl}}/reports/by-project?from=2026-01-01&to=2026-12-31&dateBasis=approvedAt
+Authorization: Bearer {{token}}
+
+###
+GET {{baseUrl}}/reports/by-user?from=2026-01-01
+Authorization: Bearer {{token}}
+
+###
+GET {{baseUrl}}/reports/by-status
+Authorization: Bearer {{token}}
+
+###
+GET {{baseUrl}}/reports/turnaround?from=2026-01-01&dateBasis=approvedAt
+Authorization: Bearer {{token}}
+
+###
+GET {{baseUrl}}/reports/unpaid
+Authorization: Bearer {{token}}
+
+### Paid register as CSV
+GET {{baseUrl}}/reports/paid-register?from=2026-10-01&dateBasis=paidAt&format=csv
+Authorization: Bearer {{token}}
+
+### Director dashboard
+GET {{baseUrl}}/dashboard/director
+Authorization: Bearer {{token}}
+
+### ---------------- Notifications ----------------
+GET {{baseUrl}}/notifications?page=1&pageSize=20
+Authorization: Bearer {{token}}
+
+###
+GET {{baseUrl}}/notifications/unread-count
+Authorization: Bearer {{token}}
+
+###
+POST {{baseUrl}}/notifications/read-all
+Authorization: Bearer {{token}}
+
+### VAPID public key
+GET {{baseUrl}}/push/public-key
+Authorization: Bearer {{token}}
+
+### ❌ Validation failure: bad date
+GET {{baseUrl}}/reports/by-user?from=2026-99-99
+Authorization: Bearer {{token}}
+
+### ❌ Validation failure: bad push subscription
+POST {{baseUrl}}/push/subscribe
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "endpoint": "not-a-url", "keys": { "p256dh": "x", "auth": "y" } }
+
+### Staff login (demo)
+# @name staff
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "demo.staff", "password": "paste-SEED_DEMO_PASSWORD" }
+
+### ❌ Permission failure: staff cannot view the dashboard -> 403
+GET {{baseUrl}}/dashboard/director
+Authorization: Bearer {{staff.response.body.data.accessToken}}

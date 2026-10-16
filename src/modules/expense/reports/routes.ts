@@ -1,0 +1,184 @@
+import type { Response } from 'express';
+import { z, type ZodTypeAny } from 'zod';
+import { createModuleRouter, dateOnly, ok, sendCsv, toCsv } from '../../../core/http';
+import { expenseStatus, expenseSummarySchema } from '../expenses/schemas';
+import * as r from './service';
+
+const m = createModuleRouter('/reports', 'Reports');
+
+const filters = z.object({
+  from: dateOnly.optional(),
+  to: dateOnly.optional(),
+  dateBasis: z.enum(['expenseDate', 'approvedAt', 'paidAt']).default('expenseDate'),
+  status: z
+    .string()
+    .regex(/^[A-Z_]+(,[A-Z_]+)*$/)
+    .optional()
+    .transform((v) => (v ? (v.split(',') as z.infer<typeof expenseStatus>[]) : undefined))
+    .refine((v) => !v || v.every((s) => expenseStatus.safeParse(s).success), 'Unknown status'),
+  projectId: z.string().uuid().optional(),
+  categoryId: z.string().uuid().optional(),
+  requestType: z.enum(['ADVANCE', 'REIMBURSEMENT']).optional(),
+  scope: z.enum(['PROJECT', 'GENERAL']).optional(),
+  submittedById: z.string().uuid().optional(),
+  format: z.enum(['json', 'csv']).default('json'),
+});
+
+type Filters = z.output<typeof filters>;
+
+function stamp(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
+}
+
+/** Registers a report endpoint returning JSON, or CSV with `?format=csv`. */
+function report<T>(
+  path: string,
+  summary: string,
+  response: ZodTypeAny,
+  load: (f: Filters) => Promise<T>,
+  csv: (data: T) => { headers: string[]; rows: (string | number | null | undefined)[][] },
+) {
+  m.route({
+    method: 'get',
+    path,
+    summary: `${summary} (JSON, or CSV with ?format=csv)`,
+    access: { all: ['expense.reports.view'] },
+    query: filters,
+    response,
+    handler: async ({ res, query }) => {
+      const data = await load(query);
+      if (query.format === 'csv') {
+        const { headers, rows } = csv(data);
+        sendCsv(res as Response, `cimes-${path.slice(1)}-${stamp()}.csv`, toCsv(headers, rows));
+        return;
+      }
+      ok(res, data);
+    },
+  });
+}
+
+const iso = (d: Date | null | undefined) => (d ? d.toISOString() : '');
+
+report(
+  '/by-user',
+  'Spend by submitter',
+  z.array(z.object({ userId: z.string(), fullName: z.string(), username: z.string(), count: z.number(), total: z.string() })),
+  r.byUser,
+  (d) => ({ headers: ['Submitter', 'Username', 'Count', 'Total (LKR)'], rows: d.map((x) => [x.fullName, x.username, x.count, x.total]) }),
+);
+
+report(
+  '/by-project',
+  'Spend by project',
+  z.array(z.object({ projectId: z.string().nullable(), code: z.string(), name: z.string(), client: z.string().nullable(), count: z.number(), total: z.string() })),
+  r.byProject,
+  (d) => ({ headers: ['Project code', 'Project', 'Client', 'Count', 'Total (LKR)'], rows: d.map((x) => [x.code, x.name, x.client, x.count, x.total]) }),
+);
+
+const catLine = z.object({ categoryId: z.string(), code: z.string(), name: z.string(), count: z.number(), total: z.string() });
+report(
+  '/by-category',
+  'Spend by category (sub-categories rolled up)',
+  z.array(catLine.extend({ children: z.array(catLine) })),
+  r.byCategory,
+  (d) => ({
+    headers: ['Category', 'Sub-category', 'Code', 'Count', 'Total (LKR)'],
+    rows: d.flatMap((c) => [[c.name, '', c.code, c.count, c.total], ...c.children.map((ch) => [c.name, ch.name, ch.code, ch.count, ch.total])]),
+  }),
+);
+
+report(
+  '/by-status',
+  'Counts and totals by status',
+  z.array(z.object({ status: expenseStatus, count: z.number(), total: z.string() })),
+  r.byStatus,
+  (d) => ({ headers: ['Status', 'Count', 'Total (LKR)'], rows: d.map((x) => [x.status, x.count, x.total]) }),
+);
+
+const stat = z.object({ count: z.number(), avgHours: z.number().nullable(), medianHours: z.number().nullable(), p90Hours: z.number().nullable() });
+report(
+  '/turnaround',
+  'Approval turnaround time (hours)',
+  z.object({ overall: stat, byLevel: z.array(stat.extend({ level: z.string() })) }),
+  r.turnaround,
+  (d) => ({
+    headers: ['Scope', 'Count', 'Average (h)', 'Median (h)', 'P90 (h)'],
+    rows: [
+      ['Overall (submit → approved)', d.overall.count, d.overall.avgHours, d.overall.medianHours, d.overall.p90Hours],
+      ...d.byLevel.map((l) => [`Level ${l.level}`, l.count, l.avgHours, l.medianHours, l.p90Hours]),
+    ],
+  }),
+);
+
+report(
+  '/unpaid',
+  'Approved but unpaid, with age',
+  z.array(
+    z.object({
+      id: z.string(),
+      referenceNo: z.string().nullable(),
+      approvedAt: z.string().datetime().nullable(),
+      ageDays: z.number(),
+      submittedBy: z.string(),
+      payeeName: z.string(),
+      project: z.string().nullable(),
+      category: z.string(),
+      requestType: z.string(),
+      amount: z.string(),
+      version: z.number(),
+    }),
+  ),
+  r.unpaid,
+  (d) => ({
+    headers: ['Reference no.', 'Approved at', 'Age (days)', 'Submitted by', 'Payee', 'Project', 'Category', 'Type', 'Amount (LKR)'],
+    rows: d.map((x) => [x.referenceNo, iso(x.approvedAt), x.ageDays, x.submittedBy, x.payeeName, x.project, x.category, x.requestType, x.amount]),
+  }),
+);
+
+report(
+  '/paid-register',
+  'Paid register (reference no., date, bank, slip/txn no.)',
+  z.array(
+    z.object({
+      id: z.string(),
+      referenceNo: z.string().nullable(),
+      paidAt: z.string().datetime().nullable(),
+      bankName: z.string(),
+      accountRef: z.string().nullable(),
+      slipOrTxnNo: z.string(),
+      amount: z.string(),
+      payeeName: z.string(),
+      submittedBy: z.string(),
+      project: z.string().nullable(),
+      category: z.string(),
+    }),
+  ),
+  r.paidRegister,
+  (d) => ({
+    headers: ['Reference no.', 'Paid at', 'Bank', 'Account ref', 'Slip / Txn no.', 'Amount (LKR)', 'Payee', 'Submitted by', 'Project', 'Category'],
+    rows: d.map((x) => [x.referenceNo, iso(x.paidAt), x.bankName, x.accountRef, x.slipOrTxnNo, x.amount, x.payeeName, x.submittedBy, x.project, x.category]),
+  }),
+);
+
+export const reportsRoutes = m;
+
+// ── Director dashboard ──
+const dash = createModuleRouter('/dashboard', 'Dashboard');
+const sc = z.object({ count: z.number(), total: z.string() });
+
+dash.route({
+  method: 'get',
+  path: '/director',
+  summary: 'Director dashboard: KPIs, trends and items needing my approval',
+  access: { all: ['dashboard.director.view'] },
+  response: z.object({
+    kpis: z.object({ pendingMine: sc, pendingAll: sc, approvedThisMonth: sc, paidThisMonth: sc, awaitingPayment: sc }),
+    monthlyTrend: z.array(z.object({ month: z.string(), approved: z.string(), paid: z.string() })),
+    spendByCategory: z.array(z.object({ categoryId: z.string(), code: z.string(), name: z.string(), total: z.string() })),
+    spendByProject: z.array(z.object({ projectId: z.string().nullable(), code: z.string(), name: z.string(), total: z.string() })),
+    needsMyApproval: z.array(expenseSummarySchema),
+  }),
+  handler: async ({ res, auth }) => ok(res, await r.directorDashboard(auth)),
+});
+
+export const dashboardRoutes = dash;

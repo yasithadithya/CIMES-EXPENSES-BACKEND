@@ -1,0 +1,88 @@
+@baseUrl = http://localhost:4000/api/v1
+
+# @name login
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "admin", "password": "Admin12345" }
+
+###
+@token = {{login.response.body.data.accessToken}}
+
+### Director login (demo)
+# @name director
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{ "identifier": "demo.director", "password": "paste-SEED_DEMO_PASSWORD" }
+
+###
+@dirToken = {{director.response.body.data.accessToken}}
+
+### Approvals inbox (only expenses where you are eligible at the current level)
+# @name pending
+GET {{baseUrl}}/approvals/pending
+Authorization: Bearer {{dirToken}}
+
+### Approve the current level (version required: a stale version → 409 CONFLICT)
+POST {{baseUrl}}/expenses/{{pending.response.body.data[0].id}}/approve
+Authorization: Bearer {{dirToken}}
+Content-Type: application/json
+
+{ "version": {{pending.response.body.data[0].version}}, "comment": "OK" }
+
+### Return for changes (comment required)
+POST {{baseUrl}}/expenses/paste-expense-id/return
+Authorization: Bearer {{dirToken}}
+Content-Type: application/json
+
+{ "version": 1, "comment": "Please attach the quotation" }
+
+### Reject (comment required)
+POST {{baseUrl}}/expenses/paste-expense-id/reject
+Authorization: Bearer {{dirToken}}
+Content-Type: application/json
+
+{ "version": 1, "comment": "Not budgeted" }
+
+### ---------------- Approval matrix ----------------
+GET {{baseUrl}}/approval-rules
+Authorization: Bearer {{token}}
+
+### Create: project expenses over LKR 200,000 → Finance → Director
+POST {{baseUrl}}/approval-rules
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+  "name": "Large project spend",
+  "requestType": "ANY",
+  "scope": "PROJECT",
+  "categoryId": null,
+  "minAmount": "200000",
+  "maxAmount": null,
+  "priority": 0,
+  "isActive": true,
+  "levels": [
+    { "levelNo": 1, "approverType": "ROLE", "roleId": "paste-finance-role-id", "label": "Finance" },
+    { "levelNo": 2, "approverType": "ROLE", "roleId": "paste-director-role-id", "label": "Director" }
+  ]
+}
+
+### ❌ Validation failure: reject without a comment
+POST {{baseUrl}}/expenses/paste-expense-id/reject
+Authorization: Bearer {{dirToken}}
+Content-Type: application/json
+
+{ "version": 1 }
+
+### ❌ Validation failure: levels must start at 1 and be contiguous
+POST {{baseUrl}}/approval-rules
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "name": "Broken", "levels": [{ "levelNo": 2, "approverType": "ROLE", "roleId": "paste-director-role-id", "label": "Director" }] }
+
+### ❌ Permission failure: a director cannot edit the matrix -> 403
+GET {{baseUrl}}/approval-rules
+Authorization: Bearer {{dirToken}}
