@@ -28,12 +28,17 @@ function r2Driver(): StorageDriver {
     region: 'auto',
     endpoint: `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
     credentials: { accessKeyId: env.R2_ACCESS_KEY_ID as string, secretAccessKey: env.R2_SECRET_ACCESS_KEY as string },
+    // AWS SDK ≥ 3.729 adds CRC32 checksums by default. In a presigned PUT that checksum is computed over an
+    // empty body, so the browser's real upload is rejected. Only send checksums when an operation requires them.
+    requestChecksumCalculation: 'WHEN_REQUIRED',
+    responseChecksumValidation: 'WHEN_REQUIRED',
   });
   const Bucket = env.R2_BUCKET as string;
   return {
     name: 'r2',
-    async presignPut(key, contentType, size) {
-      const url = await getSignedUrl(client, new PutObjectCommand({ Bucket, Key: key, ContentType: contentType, ContentLength: size }), {
+    async presignPut(key, contentType) {
+      // Size is not signed into the URL (browsers set Content-Length themselves); confirm() checks it with HEAD.
+      const url = await getSignedUrl(client, new PutObjectCommand({ Bucket, Key: key, ContentType: contentType }), {
         expiresIn: PUT_TTL_SECONDS,
       });
       return { url, headers: { 'Content-Type': contentType } };
