@@ -1,9 +1,10 @@
-import type { CategoryAppliesTo, PrismaClient } from '@prisma/client';
+import type { CategoryAppliesTo, CategoryKind, PrismaClient } from '@prisma/client';
 
 interface CategorySeed {
   code: string;
   name: string;
   appliesTo: CategoryAppliesTo;
+  kind?: CategoryKind;
   children?: { code: string; name: string }[];
 }
 
@@ -28,6 +29,12 @@ const CATEGORIES: CategorySeed[] = [
   { code: 'WSC', name: 'Workshop Consumables', appliesTo: 'BOTH' },
   { code: 'OFC', name: 'Office Consumables', appliesTo: 'GENERAL' },
   { code: 'OTH', name: 'Other', appliesTo: 'BOTH' },
+  // Used automatically for top-ups (office account funding).
+  { code: 'TOPUP', name: 'Office account top-up', appliesTo: 'GENERAL', kind: 'TOP_UP' },
+  // Offered on adjustments (bank statement items not raised in the system).
+  { code: 'ADJ-CHG', name: 'Bank charges', appliesTo: 'GENERAL', kind: 'ADJUSTMENT' },
+  { code: 'ADJ-INT', name: 'Interest', appliesTo: 'GENERAL', kind: 'ADJUSTMENT' },
+  { code: 'ADJ-OTH', name: 'Other adjustment', appliesTo: 'GENERAL', kind: 'ADJUSTMENT' },
 ];
 
 async function seedCategories(prisma: PrismaClient): Promise<void> {
@@ -35,7 +42,7 @@ async function seedCategories(prisma: PrismaClient): Promise<void> {
   for (const c of CATEGORIES) {
     const parent = await prisma.expenseCategory.upsert({
       where: { code: c.code },
-      create: { code: c.code, name: c.name, appliesTo: c.appliesTo, sortOrder: order },
+      create: { code: c.code, name: c.name, appliesTo: c.appliesTo, kind: c.kind ?? 'EXPENSE', sortOrder: order },
       update: {},
     });
     order += 10;
@@ -43,7 +50,7 @@ async function seedCategories(prisma: PrismaClient): Promise<void> {
     for (const ch of c.children ?? []) {
       await prisma.expenseCategory.upsert({
         where: { code: ch.code },
-        create: { code: ch.code, name: ch.name, appliesTo: c.appliesTo, parentId: parent.id, sortOrder: childOrder },
+        create: { code: ch.code, name: ch.name, appliesTo: c.appliesTo, kind: c.kind ?? 'EXPENSE', parentId: parent.id, sortOrder: childOrder },
         update: {},
       });
       childOrder += 10;
@@ -60,7 +67,12 @@ async function seedReferenceFormat(prisma: PrismaClient): Promise<void> {
   }
 }
 
-/** Sample matrix (only when no rules exist): ≤ 50,000 → Director; > 50,000 → Finance then Director. */
+/**
+ * Sample matrix (only when no rules exist):
+ * - Expenses ≤ 50,000 → Director; > 50,000 → Finance then Director.
+ * - Top-ups → Finance then Director (Finance-raised top-ups go straight to the Director).
+ * - Adjustments → Director.
+ */
 async function seedApprovalMatrix(prisma: PrismaClient, roles: Map<string, string>): Promise<void> {
   if ((await prisma.approvalRule.count()) > 0) return;
   const director = roles.get('Director');
@@ -69,6 +81,7 @@ async function seedApprovalMatrix(prisma: PrismaClient, roles: Map<string, strin
   await prisma.approvalRule.create({
     data: {
       name: 'Standard (up to LKR 50,000)',
+      requestType: 'EXPENSE',
       minAmount: '0',
       maxAmount: '50000',
       levels: { create: [{ levelNo: 1, approverType: 'ROLE', roleId: director, label: 'Director' }] },
@@ -77,6 +90,7 @@ async function seedApprovalMatrix(prisma: PrismaClient, roles: Map<string, strin
   await prisma.approvalRule.create({
     data: {
       name: 'High value (over LKR 50,000)',
+      requestType: 'EXPENSE',
       minAmount: '50000',
       maxAmount: null,
       levels: {
@@ -87,7 +101,30 @@ async function seedApprovalMatrix(prisma: PrismaClient, roles: Map<string, strin
       },
     },
   });
-  console.log('✓ Sample approval matrix (2 rules)');
+  await prisma.approvalRule.create({
+    data: {
+      name: 'Office account top-ups',
+      requestType: 'TOP_UP',
+      minAmount: '0',
+      maxAmount: null,
+      levels: {
+        create: [
+          { levelNo: 1, approverType: 'ROLE', roleId: finance, label: 'Finance' },
+          { levelNo: 2, approverType: 'ROLE', roleId: director, label: 'Director' },
+        ],
+      },
+    },
+  });
+  await prisma.approvalRule.create({
+    data: {
+      name: 'Adjustments (bank charges, interest)',
+      requestType: 'ADJUSTMENT',
+      minAmount: '0',
+      maxAmount: null,
+      levels: { create: [{ levelNo: 1, approverType: 'ROLE', roleId: director, label: 'Director' }] },
+    },
+  });
+  console.log('✓ Sample approval matrix (4 rules)');
 }
 
 async function seedSettings(prisma: PrismaClient): Promise<void> {

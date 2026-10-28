@@ -16,12 +16,20 @@ const SYSTEM_ROLES: { name: string; description: string; permissions: readonly P
   {
     name: 'Director',
     description: 'Approves expenses, views all expenses, reports and the director dashboard',
-    permissions: ['expense.approve', 'expense.view.all', 'expense.view.own', 'expense.reports.view', 'dashboard.director.view'],
+    permissions: ['expense.approve', 'expense.view.all', 'expense.view.own', 'expense.reports.view', 'dashboard.director.view', 'account.view.all'],
   },
   {
     name: 'Finance',
-    description: 'Records payments, views all expenses and reports, approves',
-    permissions: ['expense.payment.record', 'expense.view.all', 'expense.view.own', 'expense.reports.view', 'expense.approve'],
+    description: 'Records payments, manages bank accounts and top-ups, views all expenses and reports, approves',
+    permissions: [
+      'expense.payment.record',
+      'expense.view.all',
+      'expense.view.own',
+      'expense.reports.view',
+      'expense.approve',
+      'account.manage',
+      'account.view.all',
+    ],
   },
   { name: 'Approver', description: 'Approves expenses routed to them', permissions: ['expense.approve', 'expense.view.own'] },
   { name: 'Staff', description: 'Raises and tracks own expenses', permissions: ['expense.create', 'expense.view.own'] },

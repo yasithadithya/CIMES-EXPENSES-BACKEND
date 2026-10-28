@@ -35,6 +35,7 @@ model User {
   passwordResetTokens PasswordResetToken[]
   notifications       Notification[]
   pushSubscriptions   PushSubscription[]
+  bankAccounts        BankAccountAssignment[]
 }
 
 model RefreshToken {
@@ -209,9 +210,39 @@ model PushSubscription {
 
 // ───────────────────────────── Expense module ─────────────────────────────
 
+/// EXPENSE = spending; TOP_UP = transfer from a company account into a user's office account;
+/// ADJUSTMENT = bank charges / interest etc. found on the statement but not raised in the system.
 enum RequestType {
-  ADVANCE
-  REIMBURSEMENT
+  EXPENSE
+  TOP_UP
+  ADJUSTMENT
+}
+
+/// Where the money comes from.
+enum PaymentSource {
+  USER_ACCOUNT
+  MAIN_ACCOUNT
+}
+
+enum AdjustmentDirection {
+  /// Money out (bank charges, fees)
+  DEBIT
+  /// Money in (interest, refunds)
+  CREDIT
+}
+
+enum BankAccountType {
+  /// Office account used by staff (has a ledger / balance)
+  USER
+  /// Company main account
+  COMPANY
+}
+
+/// Which request type a category is offered for.
+enum CategoryKind {
+  EXPENSE
+  TOP_UP
+  ADJUSTMENT
 }
 
 enum ExpenseScope {
@@ -226,8 +257,9 @@ enum CategoryAppliesTo {
 }
 
 enum RuleRequestType {
-  ADVANCE
-  REIMBURSEMENT
+  EXPENSE
+  TOP_UP
+  ADJUSTMENT
   ANY
 }
 
@@ -278,6 +310,7 @@ model ExpenseCategory {
   name      String
   parentId  String?           @db.Uuid
   appliesTo CategoryAppliesTo @default(BOTH)
+  kind      CategoryKind      @default(EXPENSE)
   isActive  Boolean           @default(true)
   sortOrder Int               @default(0)
   createdAt DateTime          @default(now())
@@ -293,39 +326,46 @@ model ExpenseCategory {
 }
 
 model Expense {
-  id             String        @id @default(uuid()) @db.Uuid
-  requestType    RequestType
-  scope          ExpenseScope
-  projectId      String?       @db.Uuid
-  categoryId     String        @db.Uuid
-  expenseDate    DateTime      @db.Date
-  amount         Decimal       @db.Decimal(14, 2)
-  currency       String        @default("LKR")
-  description    String
-  payeeName      String
-  payeeDetails   String?
-  status         ExpenseStatus @default(DRAFT)
-  submittedById  String        @db.Uuid
-  submittedAt    DateTime?
-  referenceNo    String?       @unique
-  approvalRuleId String?       @db.Uuid
-  currentCycle   Int           @default(0)
+  id                  String               @id @default(uuid()) @db.Uuid
+  requestType         RequestType
+  paymentSource       PaymentSource
+  /// USER_ACCOUNT expense / TOP_UP: the office account. ADJUSTMENT: the account adjusted. MAIN_ACCOUNT expense: null.
+  bankAccountId       String?              @db.Uuid
+  /// ADJUSTMENT only
+  adjustmentDirection AdjustmentDirection?
+  scope               ExpenseScope
+  projectId           String?              @db.Uuid
+  categoryId          String               @db.Uuid
+  expenseDate         DateTime             @db.Date
+  amount              Decimal              @db.Decimal(14, 2)
+  currency            String               @default("LKR")
+  description         String
+  payeeName           String
+  payeeDetails        String?
+  status              ExpenseStatus        @default(DRAFT)
+  submittedById       String               @db.Uuid
+  submittedAt         DateTime?
+  referenceNo         String?              @unique
+  approvalRuleId      String?              @db.Uuid
+  currentCycle        Int                  @default(0)
   /// Level currently awaiting action (null unless PENDING_APPROVAL)
-  currentLevel   Int?
-  approvedAt     DateTime?
-  paidAt         DateTime?
-  cancelledAt    DateTime?
-  cancelReason   String?
-  version        Int           @default(0)
-  createdAt      DateTime      @default(now())
-  updatedAt      DateTime      @updatedAt
+  currentLevel        Int?
+  approvedAt          DateTime?
+  paidAt              DateTime?
+  cancelledAt         DateTime?
+  cancelReason        String?
+  version             Int                  @default(0)
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
 
-  project  Project?              @relation(fields: [projectId], references: [id])
-  category ExpenseCategory       @relation(fields: [categoryId], references: [id])
-  steps    ExpenseApprovalStep[]
-  payment  Payment?
+  project     Project?              @relation(fields: [projectId], references: [id])
+  category    ExpenseCategory       @relation(fields: [categoryId], references: [id])
+  bankAccount BankAccount?          @relation(fields: [bankAccountId], references: [id])
+  steps       ExpenseApprovalStep[]
+  payment     Payment?
 
   @@index([status])
+  @@index([bankAccountId, status])
   @@index([submittedById, createdAt])
   @@index([projectId])
   @@index([categoryId])
@@ -406,16 +446,62 @@ model ReferenceSequence {
 }
 
 model Payment {
-  id           String   @id @default(uuid()) @db.Uuid
-  expenseId    String   @unique @db.Uuid
-  paidAt       DateTime
-  bankName     String
-  accountRef   String?
-  slipOrTxnNo  String
-  amount       Decimal  @db.Decimal(14, 2)
-  slipFileId   String?  @db.Uuid
-  recordedById String   @db.Uuid
-  createdAt    DateTime @default(now())
+  id            String   @id @default(uuid()) @db.Uuid
+  expenseId     String   @unique @db.Uuid
+  paidAt        DateTime
+  bankName      String
+  accountRef    String?
+  slipOrTxnNo   String
+  amount        Decimal  @db.Decimal(14, 2)
+  slipFileId    String?  @db.Uuid
+  /// Account the money left from (office account, or a company account for main-account expenses and top-ups)
+  bankAccountId String?  @db.Uuid
+  recordedById  String   @db.Uuid
+  createdAt     DateTime @default(now())
 
-  expense Expense @relation(fields: [expenseId], references: [id])
+  expense     Expense      @relation(fields: [expenseId], references: [id])
+  bankAccount BankAccount? @relation(fields: [bankAccountId], references: [id])
+}
+
+// ───────────────────────────── Bank accounts ─────────────────────────────
+
+/// Office (USER) and company (COMPANY) bank accounts. Kept separate from users so an account can be
+/// handed over when someone leaves, or shared by several users.
+model BankAccount {
+  id             String          @id @default(uuid()) @db.Uuid
+  type           BankAccountType
+  name           String
+  bankName       String
+  branch         String?
+  accountNumber  String          @unique
+  accountName    String
+  /// Balance on openingDate (set at go-live). The ledger starts from here.
+  openingBalance Decimal         @default(0) @db.Decimal(14, 2)
+  openingDate    DateTime        @default(now()) @db.Date
+  notes          String?
+  isActive       Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  assignments BankAccountAssignment[]
+  expenses    Expense[]
+  payments    Payment[]
+
+  @@index([type, isActive])
+}
+
+/// Who uses an office account. A user has at most one open assignment (partial unique index in SQL).
+model BankAccountAssignment {
+  id           String    @id @default(uuid()) @db.Uuid
+  accountId    String    @db.Uuid
+  userId       String    @db.Uuid
+  assignedAt   DateTime  @default(now())
+  unassignedAt DateTime?
+  assignedById String?   @db.Uuid
+
+  account BankAccount @relation(fields: [accountId], references: [id])
+  user    User        @relation(fields: [userId], references: [id])
+
+  @@index([accountId, unassignedAt])
+  @@index([userId, unassignedAt])
 }

@@ -8,7 +8,7 @@ import { renderReference, renderScopeKey, validateTemplate, type TemplateContext
 export const DEFAULT_TEMPLATE = 'CIMES/{YY}/{SEQ:5}';
 
 interface FormatFacts {
-  requestType: 'ADVANCE' | 'REIMBURSEMENT';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
   scope: 'PROJECT' | 'GENERAL';
   categoryId: string;
   categoryParentId: string | null;
@@ -55,7 +55,7 @@ export async function nextSequence(tx: Tx, scopeKey: string): Promise<number> {
  */
 export async function generateReference(
   tx: Tx,
-  expense: { requestType: 'ADVANCE' | 'REIMBURSEMENT'; scope: 'PROJECT' | 'GENERAL'; categoryId: string; projectId: string | null },
+  expense: { requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT'; scope: 'PROJECT' | 'GENERAL'; categoryId: string; projectId: string | null },
   date: Date,
 ): Promise<{ referenceNo: string; formatId: string | null; template: string }> {
   const category = await tx.expenseCategory.findUniqueOrThrow({ where: { id: expense.categoryId } });
@@ -85,7 +85,7 @@ export async function generateReference(
 export interface FormatInput {
   name: string;
   template: string;
-  requestType?: 'ADVANCE' | 'REIMBURSEMENT' | null;
+  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | null;
   scope?: 'PROJECT' | 'GENERAL' | null;
   categoryId?: string | null;
   priority: number;
@@ -146,7 +146,7 @@ export async function update(id: string, input: FormatInput, actor: AuditActor) 
 
 export async function preview(input: {
   template: string;
-  requestType: 'ADVANCE' | 'REIMBURSEMENT';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
   scope: 'PROJECT' | 'GENERAL';
   categoryId?: string;
   projectId?: string;

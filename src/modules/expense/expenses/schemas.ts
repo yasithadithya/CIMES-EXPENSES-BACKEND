@@ -3,18 +3,29 @@ import { dateOnly, moneyInput, paginationQuery, sortQuery } from '../../../core/
 import { fileSchema } from '../../files';
 
 export const expenseStatus = z.enum(['DRAFT', 'PENDING_APPROVAL', 'RETURNED', 'APPROVED', 'PAID', 'REJECTED', 'CANCELLED']);
-export const requestType = z.enum(['ADVANCE', 'REIMBURSEMENT']);
+export const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']);
+export const paymentSource = z.enum(['USER_ACCOUNT', 'MAIN_ACCOUNT']);
+export const adjustmentDirection = z.enum(['DEBIT', 'CREDIT']);
 export const expenseScope = z.enum(['PROJECT', 'GENERAL']);
 
+/**
+ * One input for all request types (checked per type in the service):
+ * - EXPENSE: paymentSource, scope/project, category, payee required. USER_ACCOUNT uses the caller's office account.
+ * - TOP_UP: bankAccountId = office account to top up (defaults to the caller's own). Category is assigned automatically.
+ * - ADJUSTMENT: bankAccountId (defaults to the caller's own), adjustmentDirection, category, proof attachment.
+ */
 export const expenseInput = z.object({
-  requestType,
-  scope: expenseScope,
+  requestType: requestType.default('EXPENSE'),
+  paymentSource: paymentSource.nullable().optional(),
+  bankAccountId: z.string().uuid().nullable().optional(),
+  adjustmentDirection: adjustmentDirection.nullable().optional(),
+  scope: expenseScope.default('GENERAL'),
   projectId: z.string().uuid().nullable().optional(),
-  categoryId: z.string().uuid(),
+  categoryId: z.string().uuid().nullable().optional(),
   expenseDate: dateOnly,
   amount: moneyInput,
-  description: z.string().trim().min(3, 'Describe the expense').max(2000),
-  payeeName: z.string().trim().min(2, 'Enter the payee').max(200),
+  description: z.string().trim().min(3, 'Add a description').max(2000),
+  payeeName: z.string().trim().max(200).nullable().optional(),
   payeeDetails: z.string().trim().max(500).nullable().optional(),
   /** READY file IDs to attach (receipts, product photos). Replaces the current attachment set. */
   fileIds: z.array(z.string().uuid()).max(30).default([]),
@@ -52,6 +63,8 @@ const listFilters = {
     .transform((v) => (v ? (v.split(',') as z.infer<typeof expenseStatus>[]) : undefined))
     .refine((v) => !v || v.every((s) => expenseStatus.safeParse(s).success), 'Unknown status'),
   requestType: requestType.optional(),
+  paymentSource: paymentSource.optional(),
+  bankAccountId: z.string().uuid().optional(),
   scope: expenseScope.optional(),
   projectId: z.string().uuid().optional(),
   categoryId: z.string().uuid().optional(),
@@ -83,9 +96,20 @@ export const stepSchema = z.object({
   comment: z.string().nullable(),
 });
 
+const accountRef = z.object({
+  id: z.string().uuid(),
+  type: z.enum(['USER', 'COMPANY']),
+  name: z.string(),
+  bankName: z.string(),
+  accountNumber: z.string(),
+});
+
 export const expenseSummarySchema = z.object({
   id: z.string().uuid(),
   requestType,
+  paymentSource,
+  bankAccount: accountRef.nullable(),
+  adjustmentDirection: adjustmentDirection.nullable(),
   scope: expenseScope,
   project: z.object({ id: z.string().uuid(), code: z.string(), name: z.string() }).nullable(),
   category: z.object({ id: z.string().uuid(), code: z.string(), name: z.string(), parentName: z.string().nullable() }),
@@ -115,6 +139,7 @@ export const paymentSchema = z.object({
   slipOrTxnNo: z.string(),
   amount: z.string(),
   slipFileId: z.string().uuid().nullable(),
+  bankAccount: accountRef.nullable(),
   recordedBy: userRef,
   createdAt: z.string().datetime(),
 });

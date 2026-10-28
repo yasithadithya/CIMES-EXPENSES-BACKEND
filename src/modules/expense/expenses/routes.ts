@@ -59,7 +59,7 @@ m.route({
 m.route({
   method: 'get',
   path: '/awaiting-payment',
-  summary: 'Approved expenses not yet paid (oldest first, with age)',
+  summary: 'Approved company-account expenses and top-ups not yet paid (oldest first, with age)',
   access: { all: ['expense.payment.record'] },
   query: z.object({ q: z.string().trim().max(100).optional() }),
   response: z.array(
@@ -73,12 +73,14 @@ m.route({
       project: z.string().nullable(),
       category: z.string(),
       requestType: z.string(),
+      paymentSource: z.string(),
+      bankAccount: z.string().nullable(),
       amount: z.string(),
       version: z.number(),
     }),
   ),
   handler: async ({ res, query }) => {
-    const rows = await unpaid({ dateBasis: 'approvedAt' });
+    const rows = await unpaid({ dateBasis: 'approvedAt' }, { financeQueue: true });
     const term = query.q?.toLowerCase();
     ok(res, term ? rows.filter((r) => `${r.referenceNo ?? ''} ${r.payeeName} ${r.submittedBy}`.toLowerCase().includes(term)) : rows);
   },
@@ -88,7 +90,7 @@ m.route({
   method: 'get',
   path: '/:id',
   summary: 'Get an expense with attachments, approval steps, payment and timeline',
-  access: { any: ['expense.view.own', 'expense.view.all', 'expense.create', 'expense.approve', 'expense.payment.record'] },
+  access: { any: ['expense.view.own', 'expense.view.all', 'expense.create', 'expense.approve', 'expense.payment.record', 'account.manage', 'account.view.all'] },
   params: idParams,
   response: expenseDetailSchema,
   handler: async ({ res, params, auth }) => ok(res, await expenses.getDetail(auth, params.id)),
@@ -98,7 +100,7 @@ m.route({
   method: 'post',
   path: '/',
   summary: 'Create a draft expense (optionally submit immediately)',
-  access: { all: ['expense.create'] },
+  access: { any: ['expense.create', 'account.manage'] },
   body: createExpenseBody,
   response: expenseDetailSchema,
   handler: async ({ res, body, auth }) => created(res, await expenses.create(auth, body)),
@@ -108,7 +110,7 @@ m.route({
   method: 'put',
   path: '/:id',
   summary: 'Edit a DRAFT or RETURNED expense (submitter only)',
-  access: { all: ['expense.create'] },
+  access: { any: ['expense.create', 'account.manage'] },
   params: idParams,
   body: updateExpenseBody,
   response: expenseDetailSchema,
@@ -119,7 +121,7 @@ m.route({
   method: 'post',
   path: '/:id/submit',
   summary: 'Submit (or resubmit after RETURNED) for approval',
-  access: { all: ['expense.create'] },
+  access: { any: ['expense.create', 'account.manage'] },
   params: idParams,
   body: versionBody,
   response: expenseDetailSchema,
@@ -131,7 +133,7 @@ m.route({
   method: 'post',
   path: '/:id/withdraw',
   summary: 'Withdraw own DRAFT or RETURNED expense (→ CANCELLED)',
-  access: { all: ['expense.create'] },
+  access: { any: ['expense.create', 'account.manage'] },
   params: idParams,
   body: versionBody,
   response: expenseDetailSchema,
@@ -193,14 +195,14 @@ m.route({
 m.route({
   method: 'post',
   path: '/:id/payment',
-  summary: 'Record the payment of an APPROVED expense (→ PAID)',
-  access: { all: ['expense.payment.record'] },
+  summary: 'Record the payment of an APPROVED expense or top-up (→ PAID). Office-account expenses: the submitter.',
+  access: { any: ['expense.payment.record', 'expense.create'] },
   params: idParams,
   body: z.object({
     version: z.number().int().min(0),
     paidAt: z.string().datetime({ offset: true }),
-    bankName: z.string().trim().min(2).max(100),
-    accountRef: z.string().trim().max(100).nullable().optional(),
+    /** Company account paid from (not needed for office-account expenses) */
+    bankAccountId: z.string().uuid().nullable().optional(),
     slipOrTxnNo: z.string().trim().min(2).max(100),
     amount: z
       .union([z.number(), z.string()])

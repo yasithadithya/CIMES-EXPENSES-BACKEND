@@ -6,7 +6,9 @@ import { events } from '../../../core/events';
 import { BusinessRuleError, ConflictError, ForbiddenError, NotFoundError, ValidationError, fieldError, skipTake } from '../../../core/http';
 import { actorFrom, recordAudit } from '../../audit';
 import { listForOwner, syncAttachments } from '../../files';
+import { availableBalance, currentAccountOf } from '../accounts/service';
 import { act, isEligible, snapshotSteps, type ApprovalAction } from '../approvals/engine';
+import { formatLkr } from '../format';
 import { canViewExpense } from './access';
 import type { expenseInput, listAllQuery } from './schemas';
 
@@ -18,6 +20,7 @@ type ListQuery = z.output<typeof listAllQuery>;
 
 const summaryInclude = {
   project: { select: { id: true, code: true, name: true } },
+  bankAccount: { select: { id: true, type: true, name: true, bankName: true, accountNumber: true } },
   category: { select: { id: true, code: true, name: true, parent: { select: { name: true } } } },
 } as const satisfies Prisma.ExpenseInclude;
 
@@ -43,6 +46,9 @@ async function toSummaries(rows: SummaryRow[]) {
   return rows.map((r) => ({
     id: r.id,
     requestType: r.requestType,
+    paymentSource: r.paymentSource,
+    bankAccount: r.bankAccount,
+    adjustmentDirection: r.adjustmentDirection,
     scope: r.scope,
     project: r.project,
     category: { id: r.category.id, code: r.category.code, name: r.category.name, parentName: r.category.parent?.name ?? null },
@@ -69,7 +75,113 @@ export type ExpenseSummary = Awaited<ReturnType<typeof toSummaries>>[number];
 
 // ───────────── Validation ─────────────
 
-async function validateInput(tx: Tx, input: ExpenseInput): Promise<{ projectId: string | null }> {
+/** Who may raise each request type: expenses need expense.create; top-ups and adjustments also allow account.manage (Finance). */
+export function canRaise(auth: AuthContext, requestType: Expense['requestType']): boolean {
+  if (auth.permissions.has('expense.create')) return true;
+  return requestType !== 'EXPENSE' && auth.permissions.has('account.manage');
+}
+
+/** Validated columns for an expense row. */
+interface EntryData {
+  requestType: Expense['requestType'];
+  paymentSource: Expense['paymentSource'];
+  bankAccountId: string | null;
+  adjustmentDirection: Expense['adjustmentDirection'];
+  scope: Expense['scope'];
+  projectId: string | null;
+  categoryId: string;
+  payeeName: string;
+  payeeDetails: string | null;
+}
+
+async function validateCategory(tx: Tx, categoryId: string | null | undefined, kind: Expense['requestType'], scope: Expense['scope']) {
+  if (!categoryId) throw fieldError('categoryId', 'Choose a category');
+  const category = await tx.expenseCategory.findUnique({ where: { id: categoryId }, include: { parent: true } });
+  if (!category || !category.isActive || (category.parent && !category.parent.isActive)) {
+    throw fieldError('categoryId', 'Category not found or inactive');
+  }
+  if (category.kind !== kind) throw fieldError('categoryId', 'This category cannot be used here');
+  if (category.appliesTo !== 'BOTH' && category.appliesTo !== scope) {
+    throw fieldError('categoryId', `This category applies to ${category.appliesTo.toLowerCase()} expenses only`);
+  }
+  const children = await tx.expenseCategory.count({ where: { parentId: category.id, isActive: true } });
+  if (children > 0) throw fieldError('categoryId', 'Choose a sub-category');
+  return category;
+}
+
+/**
+ * Account for a top-up or adjustment: the caller's own office account by default.
+ * Any other account (including a company account) needs account.manage.
+ */
+async function resolveTargetAccount(tx: Tx, auth: AuthContext, bankAccountId: string | null | undefined, allowCompany: boolean) {
+  const own = await currentAccountOf(tx, auth.user.id);
+  const id = bankAccountId ?? own?.id;
+  if (!id) throw fieldError('bankAccountId', 'No office account is assigned to you. Ask Finance to set one up.');
+  const account = await tx.bankAccount.findUnique({ where: { id } });
+  if (!account || !account.isActive) throw fieldError('bankAccountId', 'Account not found or inactive');
+  if (account.type === 'COMPANY' && !allowCompany) throw fieldError('bankAccountId', 'Choose an office (user) account');
+  const isOwn = own?.id === account.id;
+  if (!isOwn && !auth.permissions.has('account.manage')) {
+    throw new ForbiddenError('You can only raise this for your own office account');
+  }
+  return account;
+}
+
+function todayColombo(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
+}
+
+async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Promise<EntryData> {
+  if (!canRaise(auth, input.requestType)) throw new ForbiddenError('You are not allowed to raise this request');
+
+  if (input.requestType === 'TOP_UP') {
+    const account = await resolveTargetAccount(tx, auth, input.bankAccountId, false);
+    const category = await tx.expenseCategory.findFirst({
+      where: { kind: 'TOP_UP', isActive: true, children: { none: { isActive: true } } },
+      orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+    });
+    if (!category) throw new BusinessRuleError('No top-up category is set up. Ask an administrator to add one.');
+    return {
+      requestType: 'TOP_UP',
+      paymentSource: 'MAIN_ACCOUNT',
+      bankAccountId: account.id,
+      adjustmentDirection: null,
+      scope: 'GENERAL',
+      projectId: null,
+      categoryId: category.id,
+      payeeName: account.accountName,
+      payeeDetails: `${account.bankName} · ${account.accountNumber}`,
+    };
+  }
+
+  if (input.requestType === 'ADJUSTMENT') {
+    const account = await resolveTargetAccount(tx, auth, input.bankAccountId, true);
+    if (!input.adjustmentDirection) throw fieldError('adjustmentDirection', 'Choose money out (charge) or money in (interest)');
+    const category = await validateCategory(tx, input.categoryId, 'ADJUSTMENT', 'GENERAL');
+    if (input.expenseDate > todayColombo()) throw fieldError('expenseDate', 'The statement date cannot be in the future');
+    return {
+      requestType: 'ADJUSTMENT',
+      paymentSource: account.type === 'USER' ? 'USER_ACCOUNT' : 'MAIN_ACCOUNT',
+      bankAccountId: account.id,
+      adjustmentDirection: input.adjustmentDirection,
+      scope: 'GENERAL',
+      projectId: null,
+      categoryId: category.id,
+      payeeName: account.bankName,
+      payeeDetails: `${account.name} · ${account.accountNumber}`,
+    };
+  }
+
+  // EXPENSE
+  if (!input.paymentSource) throw fieldError('paymentSource', 'Choose which account pays');
+  let bankAccountId: string | null = null;
+  if (input.paymentSource === 'USER_ACCOUNT') {
+    const account = await currentAccountOf(tx, auth.user.id);
+    if (!account || !account.isActive) {
+      throw fieldError('paymentSource', 'No office account is assigned to you. Choose the company account or ask Finance.');
+    }
+    bankAccountId = account.id;
+  }
   if (input.scope === 'PROJECT') {
     if (!input.projectId) throw fieldError('projectId', 'Select a project');
     const project = await tx.project.findUnique({ where: { id: input.projectId } });
@@ -77,21 +189,45 @@ async function validateInput(tx: Tx, input: ExpenseInput): Promise<{ projectId: 
   } else if (input.projectId) {
     throw fieldError('projectId', 'General expenses cannot have a project');
   }
-  const category = await tx.expenseCategory.findUnique({ where: { id: input.categoryId }, include: { parent: true } });
-  if (!category || !category.isActive || (category.parent && !category.parent.isActive)) {
-    throw fieldError('categoryId', 'Category not found or inactive');
+  const category = await validateCategory(tx, input.categoryId, 'EXPENSE', input.scope);
+  const payeeName = input.payeeName?.trim() ?? '';
+  if (payeeName.length < 2) throw fieldError('payeeName', 'Enter the payee');
+  return {
+    requestType: 'EXPENSE',
+    paymentSource: input.paymentSource,
+    bankAccountId,
+    adjustmentDirection: null,
+    scope: input.scope,
+    projectId: input.scope === 'PROJECT' ? (input.projectId ?? null) : null,
+    categoryId: category.id,
+    payeeName,
+    payeeDetails: input.payeeDetails || null,
+  };
+}
+
+/** Office-account expenses may not exceed the available balance (balance − pending/approved commitments). */
+async function assertWithinBalance(
+  tx: Tx,
+  e: Pick<Expense, 'requestType' | 'paymentSource' | 'bankAccountId'> & { amount: Prisma.Decimal },
+  selfId?: string,
+): Promise<void> {
+  if (e.requestType !== 'EXPENSE' || e.paymentSource !== 'USER_ACCOUNT' || !e.bankAccountId) return;
+  const account = await tx.bankAccount.findUniqueOrThrow({ where: { id: e.bankAccountId } });
+  const available = await availableBalance(tx, account, selfId);
+  if (e.amount.greaterThan(available)) {
+    throw new BusinessRuleError(
+      `The amount is more than the available balance of your office account (${formatLkr(available)}). Request a top-up first, or pay from the company account.`,
+      { available: available.toFixed(2) },
+    );
   }
-  if (category.appliesTo !== 'BOTH' && category.appliesTo !== input.scope) {
-    throw fieldError('categoryId', `This category applies to ${category.appliesTo.toLowerCase()} expenses only`);
-  }
-  const children = await tx.expenseCategory.count({ where: { parentId: category.id, isActive: true } });
-  if (children > 0) throw fieldError('categoryId', 'Choose a sub-category');
-  return { projectId: input.scope === 'PROJECT' ? (input.projectId ?? null) : null };
 }
 
 function snapshotForAudit(e: Expense) {
   return {
     requestType: e.requestType,
+    paymentSource: e.paymentSource,
+    bankAccountId: e.bankAccountId,
+    adjustmentDirection: e.adjustmentDirection,
     scope: e.scope,
     projectId: e.projectId,
     categoryId: e.categoryId,
@@ -105,8 +241,8 @@ function snapshotForAudit(e: Expense) {
 }
 
 function assertSubmitter(auth: AuthContext, e: Expense): void {
-  if (e.submittedById !== auth.user.id) throw new ForbiddenError('Only the person who raised this expense can change it');
-  if (!auth.permissions.has('expense.create')) throw new ForbiddenError('You are not allowed to raise expenses');
+  if (e.submittedById !== auth.user.id) throw new ForbiddenError('Only the person who raised this request can change it');
+  if (!canRaise(auth, e.requestType)) throw new ForbiddenError('You are not allowed to raise this request');
 }
 
 function assertVersion(e: Expense, version: number): void {
@@ -126,13 +262,18 @@ async function bumpVersion(tx: Tx, e: Expense, data: Prisma.ExpenseUpdateManyMut
 
 async function submitInTx(tx: Tx, auth: AuthContext, e: Expense): Promise<Expense> {
   if (e.status !== 'DRAFT' && e.status !== 'RETURNED') throw new BusinessRuleError('Only drafts or returned expenses can be submitted');
-  const { ruleId, cycle } = await snapshotSteps(tx, e);
+  await assertWithinBalance(tx, e, e.id);
+  if (e.requestType === 'ADJUSTMENT') {
+    const proofs = await tx.file.count({ where: { ownerType: EXPENSE_OWNER, ownerId: e.id, status: 'READY' } });
+    if (proofs === 0) throw new BusinessRuleError('Attach proof (bank statement or bank advice) before submitting the adjustment');
+  }
+  const { ruleId, cycle, startLevel } = await snapshotSteps(tx, e);
   const updated = await bumpVersion(tx, e, {
     status: 'PENDING_APPROVAL',
     submittedAt: new Date(),
     approvalRuleId: ruleId,
     currentCycle: cycle,
-    currentLevel: 1,
+    currentLevel: startLevel,
   });
   await recordAudit(tx, {
     ...actorFrom(auth),
@@ -147,18 +288,15 @@ async function submitInTx(tx: Tx, auth: AuthContext, e: Expense): Promise<Expens
 
 export async function create(auth: AuthContext, input: ExpenseInput & { submit: boolean }) {
   const e = await prisma.$transaction(async (tx) => {
-    const { projectId } = await validateInput(tx, input);
+    const data = await validateInput(tx, auth, input);
+    const amount = new Prisma.Decimal(input.amount);
+    await assertWithinBalance(tx, { ...data, amount });
     const row = await tx.expense.create({
       data: {
-        requestType: input.requestType,
-        scope: input.scope,
-        projectId,
-        categoryId: input.categoryId,
+        ...data,
         expenseDate: new Date(`${input.expenseDate}T00:00:00Z`),
-        amount: new Prisma.Decimal(input.amount),
+        amount,
         description: input.description,
-        payeeName: input.payeeName,
-        payeeDetails: input.payeeDetails || null,
         submittedById: auth.user.id,
       },
     });
@@ -177,17 +315,17 @@ export async function update(auth: AuthContext, id: string, input: ExpenseInput 
     assertSubmitter(auth, e);
     if (e.status !== 'DRAFT' && e.status !== 'RETURNED') throw new BusinessRuleError('Only drafts or returned expenses can be edited');
     assertVersion(e, input.version);
-    const { projectId } = await validateInput(tx, input);
+    if (input.requestType !== e.requestType) {
+      throw new BusinessRuleError('The request type cannot be changed. Withdraw this one and raise a new request.');
+    }
+    const data = await validateInput(tx, auth, input);
+    const amount = new Prisma.Decimal(input.amount);
+    await assertWithinBalance(tx, { ...data, amount }, e.id);
     const updated = await bumpVersion(tx, e, {
-      requestType: input.requestType,
-      scope: input.scope,
-      projectId,
-      categoryId: input.categoryId,
+      ...data,
       expenseDate: new Date(`${input.expenseDate}T00:00:00Z`),
-      amount: new Prisma.Decimal(input.amount),
+      amount,
       description: input.description,
-      payeeName: input.payeeName,
-      payeeDetails: input.payeeDetails || null,
     });
     await syncAttachments(tx, { ownerType: EXPENSE_OWNER, ownerId: id, fileIds: input.fileIds, uploaderId: auth.user.id, kinds: [...EXPENSE_FILE_KINDS] });
     await recordAudit(tx, {
@@ -285,12 +423,26 @@ export async function approvalAction(auth: AuthContext, id: string, action: Appr
   return getDetail(auth, id);
 }
 
+/**
+ * Who records the payment: the submitter for expenses paid from their office account (Finance may also do it);
+ * Finance for company-account expenses and top-ups. Adjustments are posted on approval and never paid.
+ */
+export function canPay(auth: AuthContext, e: Pick<Expense, 'requestType' | 'paymentSource' | 'submittedById'>): boolean {
+  if (e.requestType === 'ADJUSTMENT') return false;
+  if (auth.permissions.has('expense.payment.record')) return true;
+  return (
+    e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT' && e.submittedById === auth.user.id && auth.permissions.has('expense.create')
+  );
+}
+
 // ───────────── Queries ─────────────
 
 function buildWhere(q: Partial<ListQuery>): Prisma.ExpenseWhereInput {
   const and: Prisma.ExpenseWhereInput[] = [];
   if (q.status?.length) and.push({ status: { in: q.status as ExpenseStatus[] } });
   if (q.requestType) and.push({ requestType: q.requestType });
+  if (q.paymentSource) and.push({ paymentSource: q.paymentSource });
+  if (q.bankAccountId) and.push({ bankAccountId: q.bankAccountId });
   if (q.scope) and.push({ scope: q.scope });
   if (q.projectId) and.push({ projectId: q.projectId });
   if (q.categoryId) and.push({ OR: [{ categoryId: q.categoryId }, { category: { parentId: q.categoryId } }] });
@@ -369,7 +521,7 @@ export async function getDetail(auth: AuthContext, id: string) {
     include: {
       ...summaryInclude,
       steps: { orderBy: [{ cycle: 'asc' }, { levelNo: 'asc' }] },
-      payment: true,
+      payment: { include: { bankAccount: { select: { id: true, type: true, name: true, bankName: true, accountNumber: true } } } },
     },
   });
   // 404 (not 403) so IDs of other people's expenses are not confirmed.
@@ -380,7 +532,7 @@ export async function getDetail(auth: AuthContext, id: string) {
   const users = await userRefs([...e.steps.map((s) => s.actedById), ...audits.map((a) => a.actorId), e.payment?.recordedById]);
   const attachments = await listForOwner(prisma, EXPENSE_OWNER, id);
 
-  const isSubmitter = e.submittedById === auth.user.id && auth.permissions.has('expense.create');
+  const isSubmitter = e.submittedById === auth.user.id && canRaise(auth, e.requestType);
   const editable = isSubmitter && (e.status === 'DRAFT' || e.status === 'RETURNED');
   let canApprove = false;
   if (e.status === 'PENDING_APPROVAL' && e.currentLevel !== null && auth.permissions.has('expense.approve')) {
@@ -417,6 +569,7 @@ export async function getDetail(auth: AuthContext, id: string) {
           slipOrTxnNo: e.payment.slipOrTxnNo,
           amount: e.payment.amount.toFixed(2),
           slipFileId: e.payment.slipFileId,
+          bankAccount: e.payment.bankAccount,
           recordedBy: users.get(e.payment.recordedById) ?? { id: e.payment.recordedById, fullName: 'Unknown' },
           createdAt: e.payment.createdAt,
         }
@@ -435,7 +588,7 @@ export async function getDetail(auth: AuthContext, id: string) {
       discard: editable,
       approve: canApprove,
       cancel: e.status === 'APPROVED' && auth.permissions.has('expense.cancel'),
-      pay: e.status === 'APPROVED' && auth.permissions.has('expense.payment.record'),
+      pay: e.status === 'APPROVED' && canPay(auth, e),
     },
   };
 }

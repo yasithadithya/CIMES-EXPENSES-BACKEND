@@ -38,6 +38,30 @@ async function main(): Promise<void> {
     update: {},
   });
   console.log('✓ Project MV-CB-2026');
+
+  // Demo bank accounts (opening balances are placeholders; real ones are set at go-live).
+  await prisma.bankAccount.upsert({
+    where: { accountNumber: 'DEMO-MAIN-0001' },
+    create: { type: 'COMPANY', name: 'CIMES main account', bankName: 'Commercial Bank', branch: 'Colombo', accountNumber: 'DEMO-MAIN-0001', accountName: 'CIMES (PVT) LTD' },
+    update: {},
+  });
+  const staff = await prisma.user.findUniqueOrThrow({ where: { username: 'demo.staff' } });
+  const office = await prisma.bankAccount.upsert({
+    where: { accountNumber: 'DEMO-OFFICE-0001' },
+    create: {
+      type: 'USER',
+      name: 'Kasun office account',
+      bankName: 'Bank of Ceylon',
+      branch: 'Colombo',
+      accountNumber: 'DEMO-OFFICE-0001',
+      accountName: 'Kasun Perera',
+      openingBalance: '50000',
+    },
+    update: {},
+  });
+  const open = await prisma.bankAccountAssignment.findFirst({ where: { userId: staff.id, unassignedAt: null } });
+  if (!open) await prisma.bankAccountAssignment.create({ data: { accountId: office.id, userId: staff.id } });
+  console.log('✓ Demo bank accounts (main + office account for demo.staff, opening balance LKR 50,000)');
 }
 
 main()

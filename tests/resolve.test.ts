@@ -11,7 +11,7 @@ const base: Omit<RuleLike, 'id'> = {
   isActive: true,
 };
 const rule = (id: string, over: Partial<RuleLike> = {}): RuleLike => ({ ...base, id, ...over });
-const facts = { requestType: 'REIMBURSEMENT' as const, scope: 'PROJECT' as const, categoryId: 'child', categoryParentId: 'parent', amount: '20000' };
+const facts = { requestType: 'EXPENSE' as const, scope: 'PROJECT' as const, categoryId: 'child', categoryParentId: 'parent', amount: '20000' };
 
 describe('approval rule resolution', () => {
   it('returns null when nothing matches', () => {
@@ -35,7 +35,7 @@ describe('approval rule resolution', () => {
   });
 
   it('category beats scope beats type', () => {
-    const byType = rule('type', { requestType: 'REIMBURSEMENT' });
+    const byType = rule('type', { requestType: 'EXPENSE' });
     const byScope = rule('scope', { scope: 'PROJECT' });
     const byParent = rule('parent', { categoryId: 'parent' });
     const byChild = rule('child', { categoryId: 'child' });

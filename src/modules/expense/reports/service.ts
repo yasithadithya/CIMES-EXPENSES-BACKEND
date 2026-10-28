@@ -5,6 +5,16 @@ import { pendingForApprover } from '../expenses/service';
 
 export const SPEND_STATUSES: ExpenseStatus[] = ['APPROVED', 'PAID'];
 
+/**
+ * Company spend = expenses (from any account) + debit adjustments (bank charges).
+ * Top-ups only move money between company accounts, so they are left out (otherwise an office-account
+ * expense would be counted twice: once as the expense, once as the top-up that funded it).
+ * Credit adjustments (interest) are reported separately (see adjustments()).
+ */
+export const SPEND_WHERE: Prisma.ExpenseWhereInput = {
+  OR: [{ requestType: 'EXPENSE' }, { requestType: 'ADJUSTMENT', adjustmentDirection: 'DEBIT' }],
+};
+
 export interface ReportFilters {
   from?: string;
   to?: string;
@@ -13,7 +23,10 @@ export interface ReportFilters {
   status?: ExpenseStatus[];
   projectId?: string;
   categoryId?: string;
-  requestType?: 'ADVANCE' | 'REIMBURSEMENT';
+  /** When omitted, spend reports use SPEND_WHERE. */
+  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
+  paymentSource?: 'USER_ACCOUNT' | 'MAIN_ACCOUNT';
+  bankAccountId?: string;
   scope?: 'PROJECT' | 'GENERAL';
   submittedById?: string;
 }
@@ -29,8 +42,11 @@ function colomboEnd(date: string): Date {
   return new Date(`${date}T23:59:59.999+05:30`);
 }
 
-export function buildWhere(f: ReportFilters, defaultStatuses?: ExpenseStatus[]): Prisma.ExpenseWhereInput {
+export function buildWhere(f: ReportFilters, defaultStatuses?: ExpenseStatus[], spendOnly = false): Prisma.ExpenseWhereInput {
   const and: Prisma.ExpenseWhereInput[] = [];
+  if (spendOnly && !f.requestType) and.push(SPEND_WHERE);
+  if (f.paymentSource) and.push({ paymentSource: f.paymentSource });
+  if (f.bankAccountId) and.push({ bankAccountId: f.bankAccountId });
   const statuses = f.status?.length ? f.status : defaultStatuses;
   if (statuses?.length) and.push({ status: { in: statuses } });
   if (f.from || f.to) {
@@ -56,7 +72,7 @@ export function buildWhere(f: ReportFilters, defaultStatuses?: ExpenseStatus[]):
 export async function byUser(f: ReportFilters) {
   const groups = await prisma.expense.groupBy({
     by: ['submittedById'],
-    where: buildWhere(f, SPEND_STATUSES),
+    where: buildWhere(f, SPEND_STATUSES, true),
     _count: { _all: true },
     _sum: { amount: true },
   });
@@ -76,7 +92,7 @@ export async function byUser(f: ReportFilters) {
 export async function byProject(f: ReportFilters) {
   const groups = await prisma.expense.groupBy({
     by: ['projectId'],
-    where: buildWhere(f, SPEND_STATUSES),
+    where: buildWhere(f, SPEND_STATUSES, true),
     _count: { _all: true },
     _sum: { amount: true },
   });
@@ -102,7 +118,7 @@ export async function byProject(f: ReportFilters) {
 export async function byCategory(f: ReportFilters) {
   const groups = await prisma.expense.groupBy({
     by: ['categoryId'],
-    where: buildWhere(f, SPEND_STATUSES),
+    where: buildWhere(f, SPEND_STATUSES, true),
     _count: { _all: true },
     _sum: { amount: true },
   });
@@ -148,7 +164,7 @@ export async function byCategory(f: ReportFilters) {
 export async function byStatus(f: ReportFilters) {
   const groups = await prisma.expense.groupBy({
     by: ['status'],
-    where: buildWhere({ ...f, status: undefined }),
+    where: buildWhere({ ...f, status: undefined }, undefined, true),
     _count: { _all: true },
     _sum: { amount: true },
   });
@@ -190,6 +206,7 @@ export async function turnaround(f: ReportFilters) {
 
 const listInclude = {
   project: { select: { code: true, name: true } },
+  bankAccount: { select: { name: true, accountNumber: true } },
   category: { select: { code: true, name: true } },
   payment: true,
 } as const;
@@ -200,9 +217,18 @@ async function submitterNames(ids: string[]) {
 }
 
 /** Approved but not yet paid, oldest first, with age in days. */
-export async function unpaid(f: ReportFilters) {
+/**
+ * Approved but not yet paid, oldest first, with age in days.
+ * financeQueue: only what Finance pays (company-account expenses and top-ups); office-account expenses are paid by their submitters.
+ */
+export async function unpaid(f: ReportFilters, opts: { financeQueue?: boolean } = {}) {
+  const queue: Prisma.ExpenseWhereInput = opts.financeQueue
+    ? { OR: [{ requestType: 'TOP_UP' }, { requestType: 'EXPENSE', paymentSource: 'MAIN_ACCOUNT' }] }
+    : {};
   const rows = await prisma.expense.findMany({
-    where: { AND: [buildWhere({ ...f, status: undefined, dateBasis: f.dateBasis === 'paidAt' ? 'approvedAt' : f.dateBasis }), { status: 'APPROVED' }] },
+    where: {
+      AND: [buildWhere({ ...f, status: undefined, dateBasis: f.dateBasis === 'paidAt' ? 'approvedAt' : f.dateBasis }), { status: 'APPROVED' }, queue],
+    },
     include: listInclude,
     orderBy: { approvedAt: 'asc' },
   });
@@ -218,6 +244,8 @@ export async function unpaid(f: ReportFilters) {
     project: r.project?.code ?? null,
     category: r.category.name,
     requestType: r.requestType,
+    paymentSource: r.paymentSource,
+    bankAccount: r.bankAccount ? `${r.bankAccount.name} (${r.bankAccount.accountNumber})` : null,
     amount: r.amount.toFixed(2),
     version: r.version,
   }));
@@ -226,7 +254,7 @@ export async function unpaid(f: ReportFilters) {
 /** Paid register: reference no., paid date, bank, slip/txn no. */
 export async function paidRegister(f: ReportFilters) {
   const rows = await prisma.expense.findMany({
-    where: buildWhere({ ...f, status: ['PAID'], dateBasis: f.dateBasis === 'expenseDate' ? 'paidAt' : f.dateBasis }),
+    where: { AND: [buildWhere({ ...f, status: ['PAID'], dateBasis: f.dateBasis === 'expenseDate' ? 'paidAt' : f.dateBasis }), { payment: { isNot: null } }] },
     include: listInclude,
     orderBy: { paidAt: 'desc' },
   });
@@ -237,6 +265,7 @@ export async function paidRegister(f: ReportFilters) {
     paidAt: r.payment?.paidAt ?? r.paidAt,
     bankName: r.payment?.bankName ?? '',
     accountRef: r.payment?.accountRef ?? null,
+    requestType: r.requestType,
     slipOrTxnNo: r.payment?.slipOrTxnNo ?? '',
     amount: r.amount.toFixed(2),
     payeeName: r.payeeName,
@@ -244,6 +273,39 @@ export async function paidRegister(f: ReportFilters) {
     project: r.project?.code ?? null,
     category: r.category.name,
   }));
+}
+
+/** Posted adjustments (bank charges = debit, interest = credit) with totals per direction. */
+export async function adjustments(f: ReportFilters) {
+  const rows = await prisma.expense.findMany({
+    where: {
+      AND: [
+        buildWhere({ ...f, requestType: 'ADJUSTMENT', status: ['PAID'], dateBasis: f.dateBasis === 'expenseDate' ? 'expenseDate' : 'paidAt' }),
+      ],
+    },
+    include: listInclude,
+    orderBy: { expenseDate: 'desc' },
+  });
+  const names = await submitterNames(rows.map((r) => r.submittedById));
+  let debit = ZERO;
+  let credit = ZERO;
+  const lines = rows.map((r) => {
+    if (r.adjustmentDirection === 'CREDIT') credit = credit.plus(r.amount);
+    else debit = debit.plus(r.amount);
+    return {
+      id: r.id,
+      referenceNo: r.referenceNo,
+      statementDate: r.expenseDate.toISOString().slice(0, 10),
+      account: r.bankAccount ? `${r.bankAccount.name} (${r.bankAccount.accountNumber})` : '',
+      accountType: r.paymentSource === 'USER_ACCOUNT' ? ('USER' as const) : ('COMPANY' as const),
+      direction: r.adjustmentDirection ?? 'DEBIT',
+      category: r.category.name,
+      description: r.description,
+      submittedBy: names.get(r.submittedById) ?? 'Unknown',
+      amount: r.amount.toFixed(2),
+    };
+  });
+  return { totals: { debit: money(debit), credit: money(credit), net: money(credit.minus(debit)) }, rows: lines };
 }
 
 // ───────────── Director dashboard ─────────────
@@ -269,9 +331,9 @@ export async function directorDashboard(auth: AuthContext) {
   const [mine, pendingAll, approvedThisMonth, paidThisMonth, awaitingPayment] = await Promise.all([
     pendingForApprover(auth),
     sumCount({ status: 'PENDING_APPROVAL' }),
-    sumCount({ approvedAt: { gte: monthStart }, status: { in: ['APPROVED', 'PAID'] } }),
-    sumCount({ paidAt: { gte: monthStart }, status: 'PAID' }),
-    sumCount({ status: 'APPROVED' }),
+    sumCount({ AND: [SPEND_WHERE, { approvedAt: { gte: monthStart }, status: { in: ['APPROVED', 'PAID'] } }] }),
+    sumCount({ AND: [SPEND_WHERE, { paidAt: { gte: monthStart }, status: 'PAID' }] }),
+    sumCount({ status: 'APPROVED', requestType: { not: 'ADJUSTMENT' } }),
   ]);
 
   const trendRows = await prisma.$queryRaw<{ month: string; approved: Prisma.Decimal | null; paid: Prisma.Decimal | null }[]>(Prisma.sql`
@@ -280,6 +342,7 @@ export async function directorDashboard(auth: AuthContext) {
            SUM(CASE WHEN "status" = 'PAID' THEN "amount" ELSE 0 END) AS paid
     FROM "Expense"
     WHERE "approvedAt" >= ${yearAgo} AND "status" IN ('APPROVED', 'PAID')
+      AND ("requestType" = 'EXPENSE' OR ("requestType" = 'ADJUSTMENT' AND "adjustmentDirection" = 'DEBIT'))
     GROUP BY 1 ORDER BY 1`);
   const trendMap = new Map(trendRows.map((r) => [r.month, r]));
   const monthlyTrend = Array.from({ length: 12 }, (_, i) => {

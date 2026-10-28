@@ -33,7 +33,7 @@ m.route({
   method: 'get',
   path: '/options',
   summary: 'Active users for pickers (id + name only)',
-  access: { any: ['admin.users.view', 'expense.approvalMatrix.manage', 'expense.reports.view', 'expense.view.all'] },
+  access: { any: ['admin.users.view', 'expense.approvalMatrix.manage', 'expense.reports.view', 'expense.view.all', 'account.manage'] },
   query: z.object({ search: z.string().trim().max(100).optional() }),
   response: z.array(userOptionSchema),
   handler: async ({ res, query }) => ok(res, await users.options(query.search)),

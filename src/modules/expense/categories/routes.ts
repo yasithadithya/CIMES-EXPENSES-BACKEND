@@ -7,6 +7,8 @@ import * as categories from './service';
 const m = createModuleRouter('/categories', 'Categories');
 
 const appliesTo = z.enum(['PROJECT', 'GENERAL', 'BOTH']);
+/** EXPENSE categories are offered on expenses, ADJUSTMENT on adjustments; a TOP_UP category is used automatically for top-ups. */
+const kind = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']);
 const code = z
   .string()
   .trim()
@@ -21,6 +23,7 @@ export const categorySchema = z.object({
   name: z.string(),
   parentId: z.string().uuid().nullable(),
   appliesTo,
+  kind,
   isActive: z.boolean(),
   sortOrder: z.number().int(),
   createdAt: z.string().datetime(),
@@ -47,6 +50,7 @@ m.route({
     name: z.string().trim().min(2).max(100),
     parentId: z.string().uuid().nullable().optional(),
     appliesTo,
+    kind: kind.default('EXPENSE'),
     sortOrder: z.number().int().min(0).max(9999).default(0),
   }),
   response: categorySchema,
@@ -65,6 +69,7 @@ m.route({
       name: z.string().trim().min(2).max(100).optional(),
       parentId: z.string().uuid().nullable().optional(),
       appliesTo: appliesTo.optional(),
+      kind: kind.optional(),
       sortOrder: z.number().int().min(0).max(9999).optional(),
     })
     .refine((v) => Object.keys(v).length > 0, 'Nothing to update'),

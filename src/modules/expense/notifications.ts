@@ -3,6 +3,7 @@ import { events } from '../../core/events';
 import { formatLkr } from './format';
 import { notify } from '../notifications';
 import { eligibleApproverIds } from './approvals/engine';
+import { REQUEST_TYPE_LABEL } from './shared';
 
 /**
  * Expense notification dispatcher: listens to expense events (emitted after commit) and decides recipients.
@@ -12,12 +13,46 @@ import { eligibleApproverIds } from './approvals/engine';
 async function load(expenseId: string) {
   return prisma.expense.findUnique({
     where: { id: expenseId },
-    include: { category: { select: { name: true } }, project: { select: { code: true } } },
+    include: {
+      category: { select: { name: true } },
+      project: { select: { code: true } },
+      bankAccount: { select: { name: true, accountNumber: true } },
+    },
   });
 }
 
-function summary(e: NonNullable<Awaited<ReturnType<typeof load>>>): string {
+type Loaded = NonNullable<Awaited<ReturnType<typeof load>>>;
+
+function summary(e: Loaded): string {
+  if (e.requestType !== 'EXPENSE') {
+    const acct = e.bankAccount ? ` · ${e.bankAccount.name}` : '';
+    return `${REQUEST_TYPE_LABEL[e.requestType]} ${formatLkr(e.amount)}${acct}`;
+  }
   return `${formatLkr(e.amount)} · ${e.category.name}${e.project ? ` · ${e.project.code}` : ''} · ${e.payeeName}`;
+}
+
+const label = (e: Loaded) => REQUEST_TYPE_LABEL[e.requestType];
+
+/** Current holders of the entry's account, except `exclude`. */
+async function accountHolders(e: Loaded, exclude: string): Promise<string[]> {
+  if (!e.bankAccountId) return [];
+  const rows = await prisma.bankAccountAssignment.findMany({
+    where: { accountId: e.bankAccountId, unassignedAt: null, userId: { not: exclude }, user: { isActive: true } },
+    select: { userId: true },
+  });
+  return rows.map((r) => r.userId);
+}
+
+async function paymentRecorders(exclude: string): Promise<string[]> {
+  const users = await prisma.user.findMany({
+    where: {
+      isActive: true,
+      id: { not: exclude },
+      roles: { some: { role: { isActive: true, permissions: { some: { permissionKey: 'expense.payment.record' } } } } },
+    },
+    select: { id: true },
+  });
+  return users.map((u) => u.id);
 }
 
 async function notifyCurrentApprovers(expenseId: string): Promise<void> {
@@ -47,7 +82,7 @@ export function registerExpenseNotifications(): void {
     if (!e) return;
     await notify([e.submittedById], {
       type: 'expense.returned',
-      title: 'Expense returned for changes',
+      title: `${label(e)} returned for changes`,
       body: `${summary(e)}. Comment: ${comment}`,
       link: `/m/expenses/${e.id}`,
     });
@@ -58,7 +93,7 @@ export function registerExpenseNotifications(): void {
     if (!e) return;
     await notify([e.submittedById], {
       type: 'expense.rejected',
-      title: 'Expense rejected',
+      title: `${label(e)} rejected`,
       body: `${summary(e)}. Reason: ${comment}`,
       link: `/m/expenses/${e.id}`,
     });
@@ -67,38 +102,57 @@ export function registerExpenseNotifications(): void {
   events.on('expense.approved', async ({ expenseId, referenceNo }) => {
     const e = await load(expenseId);
     if (!e) return;
+
+    if (e.requestType === 'ADJUSTMENT') {
+      await notify([e.submittedById, ...(await accountHolders(e, e.submittedById))], {
+        type: 'expense.approved',
+        title: `Adjustment approved · ${referenceNo}`,
+        body: `${summary(e)} was approved and posted to the account.`,
+        link: `/m/expenses/${e.id}`,
+      });
+      return;
+    }
+
+    const ownAccount = e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT';
     await notify([e.submittedById], {
       type: 'expense.approved',
-      title: `Expense approved · ${referenceNo}`,
-      body: `${summary(e)} was approved. Reference no. ${referenceNo}.`,
+      title: `${label(e)} approved · ${referenceNo}`,
+      body: ownAccount
+        ? `${summary(e)} was approved. Pay it from your office account using reference ${referenceNo}, then record the payment.`
+        : `${summary(e)} was approved. Reference no. ${referenceNo}.`,
       link: `/m/expenses/${e.id}`,
     });
-    const finance = await prisma.user.findMany({
-      where: {
-        isActive: true,
-        id: { not: e.submittedById },
-        roles: { some: { role: { isActive: true, permissions: { some: { permissionKey: 'expense.payment.record' } } } } },
-      },
-      select: { id: true },
+    if (ownAccount) return;
+
+    if (e.requestType === 'TOP_UP') {
+      const holders = await accountHolders(e, e.submittedById);
+      if (holders.length) {
+        await notify(holders, {
+          type: 'expense.approved',
+          title: `Top-up approved · ${referenceNo}`,
+          body: `${summary(e)} was approved. Finance will transfer it.`,
+          link: `/m/expenses/${e.id}`,
+        });
+      }
+    }
+    await notify(await paymentRecorders(e.submittedById), {
+      type: 'expense.awaiting_payment',
+      title: `${e.requestType === 'TOP_UP' ? 'Ready for transfer' : 'Ready for payment'} · ${referenceNo}`,
+      body: `${summary(e)}. Use reference ${referenceNo} on the bank ${e.requestType === 'TOP_UP' ? 'transfer' : 'payment'}.`,
+      link: `/payments/${e.id}`,
     });
-    await notify(
-      finance.map((u) => u.id),
-      {
-        type: 'expense.awaiting_payment',
-        title: `Ready for payment · ${referenceNo}`,
-        body: `${summary(e)}. Use reference ${referenceNo} on the bank payment.`,
-        link: `/payments/${e.id}`,
-      },
-    );
   });
 
-  events.on('expense.paid', async ({ expenseId }) => {
+  events.on('expense.paid', async ({ expenseId, actorId }) => {
     const e = await load(expenseId);
     if (!e) return;
-    await notify([e.submittedById], {
+    const recipients = new Set([e.submittedById, ...(e.requestType === 'TOP_UP' ? await accountHolders(e, '') : [])]);
+    recipients.delete(actorId);
+    if (recipients.size === 0) return;
+    await notify([...recipients], {
       type: 'expense.paid',
-      title: `Expense paid · ${e.referenceNo ?? ''}`.trim(),
-      body: `${summary(e)} has been paid.`,
+      title: e.requestType === 'TOP_UP' ? `Office account topped up · ${e.referenceNo ?? ''}`.trim() : `${label(e)} paid · ${e.referenceNo ?? ''}`.trim(),
+      body: e.requestType === 'TOP_UP' ? `${summary(e)} has been transferred.` : `${summary(e)} has been paid.`,
       link: `/m/expenses/${e.id}`,
     });
   });

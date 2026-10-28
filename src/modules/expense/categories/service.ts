@@ -1,4 +1,4 @@
-import type { CategoryAppliesTo } from '@prisma/client';
+import type { CategoryAppliesTo, CategoryKind } from '@prisma/client';
 import { prisma, type Tx } from '../../../core/db';
 import { BusinessRuleError, NotFoundError, ValidationError } from '../../../core/http';
 import { recordAudit, type AuditActor } from '../../audit';
@@ -8,6 +8,7 @@ export interface CategoryInput {
   name: string;
   parentId?: string | null;
   appliesTo: CategoryAppliesTo;
+  kind: CategoryKind;
   sortOrder: number;
 }
 
@@ -16,12 +17,13 @@ function compatible(parent: CategoryAppliesTo, child: CategoryAppliesTo): boolea
   return parent === 'BOTH' || parent === child;
 }
 
-async function assertParent(tx: Tx, parentId: string | null | undefined, selfId: string | null, child: CategoryAppliesTo) {
+async function assertParent(tx: Tx, parentId: string | null | undefined, selfId: string | null, child: CategoryAppliesTo, kind?: CategoryKind) {
   if (!parentId) return;
   if (parentId === selfId) throw new ValidationError('A category cannot be its own parent');
   const parent = await tx.expenseCategory.findUnique({ where: { id: parentId } });
   if (!parent) throw new ValidationError('Parent category not found');
   if (parent.parentId) throw new BusinessRuleError('Only one level of sub-categories is allowed');
+  if (kind && parent.kind !== kind) throw new BusinessRuleError('A sub-category must be used for the same request type as its parent');
   if (!compatible(parent.appliesTo, child)) {
     throw new BusinessRuleError(`A sub-category of a ${parent.appliesTo} category cannot apply to ${child}`);
   }
@@ -42,7 +44,7 @@ export async function tree(isActive?: boolean) {
 
 export function create(input: CategoryInput, actor: AuditActor) {
   return prisma.$transaction(async (tx) => {
-    await assertParent(tx, input.parentId, null, input.appliesTo);
+    await assertParent(tx, input.parentId, null, input.appliesTo, input.kind);
     const row = await tx.expenseCategory.create({ data: { ...input, parentId: input.parentId ?? null } });
     await recordAudit(tx, { ...actor, action: 'category.created', entityType: 'ExpenseCategory', entityId: row.id, after: row });
     return row;
@@ -55,7 +57,12 @@ export function update(id: string, input: Partial<CategoryInput>, actor: AuditAc
     if (!before) throw new NotFoundError('Category not found');
     const nextApplies = input.appliesTo ?? before.appliesTo;
     const nextParent = input.parentId === undefined ? before.parentId : input.parentId;
-    await assertParent(tx, nextParent, before.id, nextApplies);
+    const nextKind = input.kind ?? before.kind;
+    await assertParent(tx, nextParent, before.id, nextApplies, nextKind);
+    if (input.kind && input.kind !== before.kind) {
+      const kids = await tx.expenseCategory.count({ where: { parentId: before.id } });
+      if (kids > 0) throw new BusinessRuleError('Change the sub-categories first; a parent and its sub-categories must share a type');
+    }
     if (input.appliesTo) {
       const kids = await tx.expenseCategory.findMany({ where: { parentId: before.id } });
       if (kids.some((k) => !compatible(nextApplies, k.appliesTo))) {

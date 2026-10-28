@@ -22,6 +22,9 @@ export const PERMISSIONS = {
   'expense.cancel': { label: 'Cancel approved expenses', group: 'Expenses' },
   'expense.reports.view': { label: 'View expense reports', group: 'Expenses: reporting' },
 
+  'account.manage': { label: 'Manage bank accounts, raise top-ups and company-account adjustments', group: 'Accounts' },
+  'account.view.all': { label: 'View all office account summaries', group: 'Accounts' },
+
   'dashboard.director.view': { label: 'View director dashboard', group: 'Dashboards' },
 } as const satisfies Record<string, { label: string; group: string }>;
 

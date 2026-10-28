@@ -18,7 +18,9 @@ const filters = z.object({
     .refine((v) => !v || v.every((s) => expenseStatus.safeParse(s).success), 'Unknown status'),
   projectId: z.string().uuid().optional(),
   categoryId: z.string().uuid().optional(),
-  requestType: z.enum(['ADVANCE', 'REIMBURSEMENT']).optional(),
+  requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']).optional(),
+  paymentSource: z.enum(['USER_ACCOUNT', 'MAIN_ACCOUNT']).optional(),
+  bankAccountId: z.string().uuid().optional(),
   scope: z.enum(['PROJECT', 'GENERAL']).optional(),
   submittedById: z.string().uuid().optional(),
   format: z.enum(['json', 'csv']).default('json'),
@@ -124,14 +126,28 @@ report(
       project: z.string().nullable(),
       category: z.string(),
       requestType: z.string(),
+      paymentSource: z.string(),
+      bankAccount: z.string().nullable(),
       amount: z.string(),
       version: z.number(),
     }),
   ),
   r.unpaid,
   (d) => ({
-    headers: ['Reference no.', 'Approved at', 'Age (days)', 'Submitted by', 'Payee', 'Project', 'Category', 'Type', 'Amount (LKR)'],
-    rows: d.map((x) => [x.referenceNo, iso(x.approvedAt), x.ageDays, x.submittedBy, x.payeeName, x.project, x.category, x.requestType, x.amount]),
+    headers: ['Reference no.', 'Approved at', 'Age (days)', 'Submitted by', 'Payee', 'Project', 'Category', 'Type', 'Paid from', 'Account', 'Amount (LKR)'],
+    rows: d.map((x) => [
+      x.referenceNo,
+      iso(x.approvedAt),
+      x.ageDays,
+      x.submittedBy,
+      x.payeeName,
+      x.project,
+      x.category,
+      x.requestType,
+      x.paymentSource === 'USER_ACCOUNT' ? 'Office account' : 'Company account',
+      x.bankAccount,
+      x.amount,
+    ]),
   }),
 );
 
@@ -145,6 +161,7 @@ report(
       paidAt: z.string().datetime().nullable(),
       bankName: z.string(),
       accountRef: z.string().nullable(),
+      requestType: z.string(),
       slipOrTxnNo: z.string(),
       amount: z.string(),
       payeeName: z.string(),
@@ -155,8 +172,45 @@ report(
   ),
   r.paidRegister,
   (d) => ({
-    headers: ['Reference no.', 'Paid at', 'Bank', 'Account ref', 'Slip / Txn no.', 'Amount (LKR)', 'Payee', 'Submitted by', 'Project', 'Category'],
-    rows: d.map((x) => [x.referenceNo, iso(x.paidAt), x.bankName, x.accountRef, x.slipOrTxnNo, x.amount, x.payeeName, x.submittedBy, x.project, x.category]),
+    headers: ['Reference no.', 'Type', 'Paid at', 'Bank', 'Account', 'Slip / Txn no.', 'Amount (LKR)', 'Payee', 'Submitted by', 'Project', 'Category'],
+    rows: d.map((x) => [x.referenceNo, x.requestType, iso(x.paidAt), x.bankName, x.accountRef, x.slipOrTxnNo, x.amount, x.payeeName, x.submittedBy, x.project, x.category]),
+  }),
+);
+
+report(
+  '/adjustments',
+  'Posted adjustments: bank charges (debit) and interest (credit)',
+  z.object({
+    totals: z.object({ debit: z.string(), credit: z.string(), net: z.string() }),
+    rows: z.array(
+      z.object({
+        id: z.string(),
+        referenceNo: z.string().nullable(),
+        statementDate: z.string(),
+        account: z.string(),
+        accountType: z.enum(['USER', 'COMPANY']),
+        direction: z.enum(['DEBIT', 'CREDIT']),
+        category: z.string(),
+        description: z.string(),
+        submittedBy: z.string(),
+        amount: z.string(),
+      }),
+    ),
+  }),
+  r.adjustments,
+  (d) => ({
+    headers: ['Reference no.', 'Statement date', 'Account', 'Account type', 'Direction', 'Category', 'Description', 'Raised by', 'Amount (LKR)'],
+    rows: d.rows.map((x) => [
+      x.referenceNo,
+      x.statementDate,
+      x.account,
+      x.accountType === 'USER' ? 'Office' : 'Company',
+      x.direction === 'DEBIT' ? 'Money out' : 'Money in',
+      x.category,
+      x.description,
+      x.submittedBy,
+      x.amount,
+    ]),
   }),
 );
 

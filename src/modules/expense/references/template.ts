@@ -1,7 +1,7 @@
 /**
  * Reference number templates. Tokens:
  *   {YYYY} {YY} {MM}  approval date (Asia/Colombo)
- *   {TYPE}            ADV | REM
+ *   {TYPE}            EXP | TOP | ADJ
  *   {SCOPE}           PRJ | GEN
  *   {CAT}             category code
  *   {PRJ}             project code (GEN for general expenses)
@@ -12,9 +12,11 @@ const TOKEN_RE = /\{([A-Z]+)(?::(\d+))?\}/g;
 const SIMPLE_TOKENS = new Set(['YYYY', 'YY', 'MM', 'TYPE', 'SCOPE', 'CAT', 'PRJ']);
 export const SEQ_PLACEHOLDER = '{SEQ}';
 
+const TYPE_CODE = { EXPENSE: 'EXP', TOP_UP: 'TOP', ADJUSTMENT: 'ADJ' } as const;
+
 export interface TemplateContext {
   date: Date;
-  requestType: 'ADVANCE' | 'REIMBURSEMENT';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
   scope: 'PROJECT' | 'GENERAL';
   categoryCode: string;
   projectCode?: string | null;
@@ -64,7 +66,7 @@ function tokenValue(name: string, ctx: TemplateContext): string {
     case 'MM':
       return mm;
     case 'TYPE':
-      return ctx.requestType === 'ADVANCE' ? 'ADV' : 'REM';
+      return TYPE_CODE[ctx.requestType];
     case 'SCOPE':
       return ctx.scope === 'PROJECT' ? 'PRJ' : 'GEN';
     case 'CAT':

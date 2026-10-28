@@ -11,6 +11,7 @@ import { systemRoutes } from './core/system/routes';
 import { auditRoutes } from './modules/audit';
 import { authRoutes } from './modules/auth';
 import {
+  accountsRoutes,
   approvalRulesRoutes,
   approvalsRoutes,
   categoriesRoutes,
@@ -38,6 +39,7 @@ export const moduleRouters: ModuleRouter[] = [
   filesRoutes,
   projectsRoutes,
   categoriesRoutes,
+  accountsRoutes,
   expensesRoutes,
   approvalsRoutes,
   approvalRulesRoutes,

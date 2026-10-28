@@ -1,0 +1,335 @@
+import { Prisma, type BankAccount, type BankAccountType } from '@prisma/client';
+import type { AuthContext } from '../../../core/auth';
+import { prisma, type Db } from '../../../core/db';
+import { BusinessRuleError, NotFoundError, ValidationError, fieldError } from '../../../core/http';
+import { recordAudit, type AuditActor } from '../../audit';
+
+/**
+ * Office (USER) and company (COMPANY) bank accounts.
+ *
+ * Balance of an account = opening balance
+ *   + paid top-ups − paid expenses − posted debit adjustments + posted credit adjustments.
+ * "Committed" = expenses and debit adjustments still pending approval or approved but not yet paid.
+ * Available = balance − committed (what a new expense is checked against).
+ */
+
+const ZERO = new Prisma.Decimal(0);
+const OPEN: ('PENDING_APPROVAL' | 'APPROVED')[] = ['PENDING_APPROVAL', 'APPROVED'];
+
+export interface AccountTotals {
+  balance: Prisma.Decimal;
+  committed: Prisma.Decimal;
+  incoming: Prisma.Decimal;
+}
+
+const holderInclude = {
+  assignments: {
+    where: { unassignedAt: null },
+    orderBy: { assignedAt: 'asc' },
+    include: { user: { select: { id: true, fullName: true, username: true } } },
+  },
+} as const satisfies Prisma.BankAccountInclude;
+
+type AccountRow = Prisma.BankAccountGetPayload<{ include: typeof holderInclude }>;
+
+function toDto(a: AccountRow) {
+  return {
+    id: a.id,
+    type: a.type,
+    name: a.name,
+    bankName: a.bankName,
+    branch: a.branch,
+    accountNumber: a.accountNumber,
+    accountName: a.accountName,
+    openingBalance: a.openingBalance.toFixed(2),
+    openingDate: a.openingDate.toISOString().slice(0, 10),
+    notes: a.notes,
+    isActive: a.isActive,
+    holders: a.assignments.map((x) => ({ id: x.user.id, fullName: x.user.fullName, username: x.user.username, assignedAt: x.assignedAt })),
+    createdAt: a.createdAt,
+    updatedAt: a.updatedAt,
+  };
+}
+
+function totalsDto(a: Pick<BankAccount, 'openingBalance'>, t: AccountTotals | undefined) {
+  const balance = t?.balance ?? a.openingBalance;
+  const committed = t?.committed ?? ZERO;
+  return {
+    openingBalance: a.openingBalance.toFixed(2),
+    balance: balance.toFixed(2),
+    committed: committed.toFixed(2),
+    available: balance.minus(committed).toFixed(2),
+    incoming: (t?.incoming ?? ZERO).toFixed(2),
+  };
+}
+
+/** Balances for several accounts in one query. `excludeExpenseId` leaves one entry out (the one being edited). */
+export async function computeTotals(db: Db, accounts: Pick<BankAccount, 'id' | 'openingBalance'>[], excludeExpenseId?: string) {
+  const result = new Map<string, AccountTotals>();
+  for (const a of accounts) result.set(a.id, { balance: a.openingBalance, committed: ZERO, incoming: ZERO });
+  if (accounts.length === 0) return result;
+  const groups = await db.expense.groupBy({
+    by: ['bankAccountId', 'requestType', 'adjustmentDirection', 'status'],
+    where: {
+      bankAccountId: { in: accounts.map((a) => a.id) },
+      status: { in: ['PAID', ...OPEN] },
+      ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}),
+    },
+    _sum: { amount: true },
+  });
+  for (const g of groups) {
+    const t = g.bankAccountId ? result.get(g.bankAccountId) : undefined;
+    if (!t) continue;
+    const sum = g._sum.amount ?? ZERO;
+    const isCredit = g.requestType === 'TOP_UP' || (g.requestType === 'ADJUSTMENT' && g.adjustmentDirection === 'CREDIT');
+    if (g.status === 'PAID') {
+      t.balance = isCredit ? t.balance.plus(sum) : t.balance.minus(sum);
+    } else if (isCredit) {
+      if (g.requestType === 'TOP_UP') t.incoming = t.incoming.plus(sum);
+    } else {
+      t.committed = t.committed.plus(sum);
+    }
+  }
+  return result;
+}
+
+/** The caller's current office account (USER type, open assignment), or null. */
+export async function currentAccountOf(db: Db, userId: string) {
+  const a = await db.bankAccountAssignment.findFirst({
+    where: { userId, unassignedAt: null, account: { type: 'USER' } },
+    include: { account: true },
+  });
+  return a?.account ?? null;
+}
+
+/** Available balance of an account, optionally ignoring one entry. */
+export async function availableBalance(db: Db, account: Pick<BankAccount, 'id' | 'openingBalance'>, excludeExpenseId?: string): Promise<Prisma.Decimal> {
+  const t = (await computeTotals(db, [account], excludeExpenseId)).get(account.id)!;
+  return t.balance.minus(t.committed);
+}
+
+export async function isHolder(db: Db, accountId: string, userId: string): Promise<boolean> {
+  return (await db.bankAccountAssignment.count({ where: { accountId, userId, unassignedAt: null } })) > 0;
+}
+
+function canSeeAll(auth: AuthContext): boolean {
+  return auth.permissions.has('account.view.all') || auth.permissions.has('account.manage');
+}
+
+// ───────────── Queries ─────────────
+
+export async function list(filter: { type?: BankAccountType; isActive?: boolean }) {
+  const rows = await prisma.bankAccount.findMany({
+    where: { ...(filter.type ? { type: filter.type } : {}), ...(filter.isActive === undefined ? {} : { isActive: filter.isActive }) },
+    include: holderInclude,
+    orderBy: [{ type: 'asc' }, { isActive: 'desc' }, { name: 'asc' }],
+  });
+  const totals = await computeTotals(prisma, rows.filter((r) => r.type === 'USER'));
+  return rows.map((r) => ({ ...toDto(r), totals: r.type === 'USER' ? totalsDto(r, totals.get(r.id)) : null }));
+}
+
+/** Compact list for pickers (active accounts only). */
+export async function options(type?: BankAccountType) {
+  const rows = await prisma.bankAccount.findMany({
+    where: { isActive: true, ...(type ? { type } : {}) },
+    include: holderInclude,
+    orderBy: [{ type: 'asc' }, { name: 'asc' }],
+  });
+  return rows.map((r) => ({
+    id: r.id,
+    type: r.type,
+    name: r.name,
+    bankName: r.bankName,
+    accountNumber: r.accountNumber,
+    holders: r.assignments.map((x) => x.user.fullName),
+  }));
+}
+
+export async function mine(userId: string) {
+  const assignment = await prisma.bankAccountAssignment.findFirst({
+    where: { userId, unassignedAt: null, account: { type: 'USER' } },
+    include: { account: { include: holderInclude } },
+  });
+  if (!assignment) return null;
+  const a = assignment.account;
+  const totals = await computeTotals(prisma, [a]);
+  return { ...toDto(a), totals: totalsDto(a, totals.get(a.id)) };
+}
+
+/** Account summary + ledger (USER accounts) for holders and for account.view.all / account.manage. */
+export async function detail(auth: AuthContext, id: string) {
+  const a = await prisma.bankAccount.findUnique({ where: { id }, include: holderInclude });
+  if (!a || (!canSeeAll(auth) && !(await isHolder(prisma, id, auth.user.id)))) throw new NotFoundError('Account not found');
+  const totals = await computeTotals(prisma, [a]);
+
+  const [posted, open] = await Promise.all([
+    prisma.expense.findMany({
+      where: { bankAccountId: id, status: 'PAID' },
+      include: { category: { select: { name: true } } },
+      orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }],
+    }),
+    prisma.expense.findMany({
+      where: { bankAccountId: id, status: { in: OPEN } },
+      include: { category: { select: { name: true } } },
+      orderBy: { createdAt: 'asc' },
+    }),
+  ]);
+  const users = await prisma.user.findMany({
+    where: { id: { in: [...new Set([...posted, ...open].map((e) => e.submittedById))] } },
+    select: { id: true, fullName: true },
+  });
+  const names = new Map(users.map((u) => [u.id, u.fullName]));
+
+  let running = a.openingBalance;
+  const entries = posted.map((e) => {
+    const credit = e.requestType === 'TOP_UP' || (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT');
+    running = credit ? running.plus(e.amount) : running.minus(e.amount);
+    return {
+      id: e.id,
+      date: e.paidAt,
+      referenceNo: e.referenceNo,
+      requestType: e.requestType,
+      adjustmentDirection: e.adjustmentDirection,
+      category: e.category.name,
+      description: e.description,
+      payeeName: e.payeeName,
+      submittedBy: names.get(e.submittedById) ?? 'Unknown',
+      debit: credit ? null : e.amount.toFixed(2),
+      credit: credit ? e.amount.toFixed(2) : null,
+      balance: running.toFixed(2),
+    };
+  });
+
+  return {
+    account: toDto(a),
+    totals: totalsDto(a, totals.get(a.id)),
+    entries,
+    open: open.map((e) => ({
+      id: e.id,
+      referenceNo: e.referenceNo,
+      requestType: e.requestType,
+      adjustmentDirection: e.adjustmentDirection,
+      status: e.status as 'PENDING_APPROVAL' | 'APPROVED',
+      category: e.category.name,
+      description: e.description,
+      submittedBy: names.get(e.submittedById) ?? 'Unknown',
+      amount: e.amount.toFixed(2),
+      createdAt: e.createdAt,
+    })),
+  };
+}
+
+// ───────────── Commands ─────────────
+
+export interface AccountInput {
+  type: BankAccountType;
+  name: string;
+  bankName: string;
+  branch?: string | null;
+  accountNumber: string;
+  accountName: string;
+  openingBalance: string;
+  openingDate: string;
+  notes?: string | null;
+}
+
+function data(input: Omit<AccountInput, 'type'>) {
+  return {
+    name: input.name,
+    bankName: input.bankName,
+    branch: input.branch || null,
+    accountNumber: input.accountNumber,
+    accountName: input.accountName,
+    openingBalance: new Prisma.Decimal(input.openingBalance),
+    openingDate: new Date(`${input.openingDate}T00:00:00Z`),
+    notes: input.notes || null,
+  };
+}
+
+async function load(db: Db, id: string) {
+  const a = await db.bankAccount.findUnique({ where: { id }, include: holderInclude });
+  if (!a) throw new NotFoundError('Account not found');
+  return a;
+}
+
+export async function create(input: AccountInput, actor: AuditActor) {
+  const row = await prisma.$transaction(async (tx) => {
+    if (await tx.bankAccount.findUnique({ where: { accountNumber: input.accountNumber } })) {
+      throw fieldError('accountNumber', 'This account number already exists');
+    }
+    const r = await tx.bankAccount.create({ data: { type: input.type, ...data(input) }, include: holderInclude });
+    await recordAudit(tx, { ...actor, action: 'bankAccount.created', entityType: 'BankAccount', entityId: r.id, after: toDto(r) });
+    return r;
+  });
+  return toDto(row);
+}
+
+export async function update(id: string, input: Omit<AccountInput, 'type'>, actor: AuditActor) {
+  const row = await prisma.$transaction(async (tx) => {
+    const before = await load(tx, id);
+    const clash = await tx.bankAccount.findFirst({ where: { accountNumber: input.accountNumber, id: { not: id } } });
+    if (clash) throw fieldError('accountNumber', 'This account number already exists');
+    const r = await tx.bankAccount.update({ where: { id }, data: data(input), include: holderInclude });
+    await recordAudit(tx, { ...actor, action: 'bankAccount.updated', entityType: 'BankAccount', entityId: id, before: toDto(before), after: toDto(r) });
+    return r;
+  });
+  return toDto(row);
+}
+
+export async function setActive(id: string, isActive: boolean, actor: AuditActor) {
+  const row = await prisma.$transaction(async (tx) => {
+    const before = await load(tx, id);
+    if (!isActive && before.assignments.length > 0) {
+      throw new BusinessRuleError('Remove the users from this account before deactivating it');
+    }
+    const r = await tx.bankAccount.update({ where: { id }, data: { isActive }, include: holderInclude });
+    await recordAudit(tx, {
+      ...actor,
+      action: isActive ? 'bankAccount.activated' : 'bankAccount.deactivated',
+      entityType: 'BankAccount',
+      entityId: id,
+      before: { isActive: before.isActive },
+      after: { isActive },
+    });
+    return r;
+  });
+  return toDto(row);
+}
+
+/** Gives a user this office account. Any other office account the user holds is released first. */
+export async function assign(id: string, userId: string, actor: AuditActor) {
+  const row = await prisma.$transaction(async (tx) => {
+    const account = await load(tx, id);
+    if (account.type !== 'USER') throw new BusinessRuleError('Only office (user) accounts can be assigned to users');
+    if (!account.isActive) throw new BusinessRuleError('This account is inactive');
+    const user = await tx.user.findUnique({ where: { id: userId } });
+    if (!user || !user.isActive) throw new ValidationError('User not found or inactive');
+    const current = await tx.bankAccountAssignment.findFirst({ where: { userId, unassignedAt: null } });
+    if (current?.accountId === id) throw new BusinessRuleError(`${user.fullName} already uses this account`);
+    const now = new Date();
+    if (current) await tx.bankAccountAssignment.update({ where: { id: current.id }, data: { unassignedAt: now } });
+    await tx.bankAccountAssignment.create({ data: { accountId: id, userId, assignedAt: now, assignedById: actor.actorId ?? null } });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'bankAccount.assigned',
+      entityType: 'BankAccount',
+      entityId: id,
+      before: current ? { userId, previousAccountId: current.accountId } : null,
+      after: { userId, fullName: user.fullName },
+    });
+    return load(tx, id);
+  });
+  return toDto(row);
+}
+
+export async function unassign(id: string, userId: string, actor: AuditActor) {
+  const row = await prisma.$transaction(async (tx) => {
+    await load(tx, id);
+    const current = await tx.bankAccountAssignment.findFirst({ where: { accountId: id, userId, unassignedAt: null } });
+    if (!current) throw new BusinessRuleError('This user does not use this account');
+    await tx.bankAccountAssignment.update({ where: { id: current.id }, data: { unassignedAt: new Date() } });
+    await recordAudit(tx, { ...actor, action: 'bankAccount.unassigned', entityType: 'BankAccount', entityId: id, before: { userId }, after: null });
+    return load(tx, id);
+  });
+  return toDto(row);
+}

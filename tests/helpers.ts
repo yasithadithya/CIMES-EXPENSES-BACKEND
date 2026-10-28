@@ -7,6 +7,8 @@ export { prisma };
 
 const TABLES = [
   'Payment',
+  'BankAccountAssignment',
+  'BankAccount',
   'ExpenseApprovalStep',
   'Expense',
   'ApprovalRuleLevel',
@@ -101,7 +103,8 @@ export async function standardFixture() {
 
 export function expenseInput(categoryId: string, amount: string) {
   return {
-    requestType: 'REIMBURSEMENT' as const,
+    requestType: 'EXPENSE' as const,
+    paymentSource: 'MAIN_ACCOUNT' as const,
     scope: 'GENERAL' as const,
     projectId: null,
     categoryId,

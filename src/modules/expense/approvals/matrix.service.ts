@@ -14,7 +14,7 @@ export interface LevelInput {
 
 export interface RuleInput {
   name: string;
-  requestType: 'ADVANCE' | 'REIMBURSEMENT' | 'ANY';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'ANY';
   scope: 'PROJECT' | 'GENERAL' | 'ANY';
   categoryId: string | null;
   minAmount: string;

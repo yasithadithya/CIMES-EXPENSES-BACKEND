@@ -4,7 +4,7 @@ import { renderReference, renderScopeKey, validateTemplate, type TemplateContext
 // 31 Dec 2026 20:00 UTC is already 1 Jan 2027 in Asia/Colombo (UTC+05:30)
 const ctx: TemplateContext = {
   date: new Date('2026-12-31T20:00:00Z'),
-  requestType: 'ADVANCE',
+  requestType: 'TOP_UP',
   scope: 'PROJECT',
   categoryCode: 'PRJ-MAT',
   projectCode: 'MV-CB',
@@ -16,11 +16,11 @@ describe('reference templates', () => {
   });
 
   it('renders all tokens using the Colombo date', () => {
-    expect(renderReference('{YYYY}-{MM}/{TYPE}/{SCOPE}/{CAT}/{PRJ}/{SEQ:3}', ctx, 7)).toBe('2027-01/ADV/PRJ/PRJ-MAT/MV-CB/007');
+    expect(renderReference('{YYYY}-{MM}/{TYPE}/{SCOPE}/{CAT}/{PRJ}/{SEQ:3}', ctx, 7)).toBe('2027-01/TOP/PRJ/PRJ-MAT/MV-CB/007');
   });
 
-  it('uses GEN for {PRJ} on general expenses and REM for reimbursements', () => {
-    expect(renderReference('{TYPE}/{PRJ}/{SEQ:2}', { ...ctx, scope: 'GENERAL', projectCode: null, requestType: 'REIMBURSEMENT' }, 3)).toBe('REM/GEN/03');
+  it('uses GEN for {PRJ} on general expenses and EXP for expenses', () => {
+    expect(renderReference('{TYPE}/{PRJ}/{SEQ:2}', { ...ctx, scope: 'GENERAL', projectCode: null, requestType: 'EXPENSE' }, 3)).toBe('EXP/GEN/03');
   });
 
   it('does not truncate sequences longer than the width', () => {

@@ -11,4 +11,15 @@ export const EXPENSE_READ_ACCESS: PermissionKey[] = [
   'expense.referenceFormat.manage',
   'expense.reports.view',
   'expense.payment.record',
+  'account.manage',
+  'account.view.all',
 ];
+
+export const REQUEST_TYPES = ['EXPENSE', 'TOP_UP', 'ADJUSTMENT'] as const;
+export type RequestTypeKey = (typeof REQUEST_TYPES)[number];
+
+export const REQUEST_TYPE_LABEL: Record<RequestTypeKey, string> = {
+  EXPENSE: 'Expense',
+  TOP_UP: 'Top-up',
+  ADJUSTMENT: 'Adjustment',
+};

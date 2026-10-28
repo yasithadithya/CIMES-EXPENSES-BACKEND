@@ -8,7 +8,7 @@ const m = createModuleRouter('/reference-formats', 'Reference formats');
 const formatBody = z.object({
   name: z.string().trim().min(2).max(100),
   template: z.string().trim().min(3).max(100),
-  requestType: z.enum(['ADVANCE', 'REIMBURSEMENT']).nullable().default(null),
+  requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']).nullable().default(null),
   scope: z.enum(['PROJECT', 'GENERAL']).nullable().default(null),
   categoryId: z.string().uuid().nullable().default(null),
   priority: z.number().int().min(0).max(1000).default(0),
@@ -19,7 +19,7 @@ const formatSchema = z.object({
   id: z.string().uuid(),
   name: z.string(),
   template: z.string(),
-  requestType: z.enum(['ADVANCE', 'REIMBURSEMENT']).nullable(),
+  requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']).nullable(),
   scope: z.enum(['PROJECT', 'GENERAL']).nullable(),
   categoryId: z.string().uuid().nullable(),
   category: z.object({ id: z.string(), code: z.string(), name: z.string() }).nullable(),
@@ -66,7 +66,7 @@ m.route({
   access: { all: ['expense.referenceFormat.manage'] },
   body: z.object({
     template: z.string().max(100),
-    requestType: z.enum(['ADVANCE', 'REIMBURSEMENT']).default('REIMBURSEMENT'),
+    requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']).default('EXPENSE'),
     scope: z.enum(['PROJECT', 'GENERAL']).default('GENERAL'),
     categoryId: z.string().uuid().optional(),
     projectId: z.string().uuid().optional(),
