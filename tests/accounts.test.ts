@@ -4,7 +4,7 @@ import { registerModules } from '../src/bootstrap';
 import * as accounts from '../src/modules/expense/accounts/service';
 import * as expenses from '../src/modules/expense/expenses/service';
 import { recordPayment } from '../src/modules/expense/payments/service';
-import { byCategory, unpaid } from '../src/modules/expense/reports/service';
+import { accountMovements, byCategory, paidRegister, unpaid } from '../src/modules/expense/reports/service';
 import { authFor, expenseInput, makeRole, makeUser, prisma, standardFixture } from './helpers';
 
 type Base = Awaited<ReturnType<typeof standardFixture>>;
@@ -159,6 +159,28 @@ describe('top-ups', () => {
     await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
     const report = await byCategory({ dateBasis: 'expenseDate' });
     expect(report).toEqual([]);
+  });
+
+  it('paid top-ups show as money out of the company account they were paid from', async () => {
+    const fin = await authFor(f.fin.id);
+    let e = await expenses.create(fin, topUp('5000', f.office.id));
+    e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
+    // Approved but not yet paid: nothing has left the account.
+    expect((await accountMovements({ dateBasis: 'paidAt' })).totals.moneyOut).toBe('0.00');
+    await recordPayment(fin, e.id, { version: e.version, paidAt: new Date().toISOString(), bankAccountId: f.company.id, slipOrTxnNo: 'TX3', amount: '5000' });
+
+    // An office-account expense is not company-account money.
+    const staff = await authFor(f.staff.id);
+    let own1 = await expenses.create(staff, { ...own('700'), submit: true });
+    own1 = await expenses.approvalAction(await authFor(f.d1.id), own1.id, 'approve', own1.version);
+    await recordPayment(staff, own1.id, { version: own1.version, paidAt: new Date().toISOString(), slipOrTxnNo: 'TX4', amount: '700' });
+
+    const m = await accountMovements({ dateBasis: 'paidAt' });
+    expect(m.totals).toMatchObject({ topUps: '5000.00', expenses: '0.00', moneyOut: '5000.00', net: '-5000.00' });
+    expect(m.accounts).toEqual([expect.objectContaining({ accountId: f.company.id, topUps: '5000.00' })]);
+    expect(m.rows.map((r) => [r.requestType, r.direction, r.accountId, r.amount])).toEqual([['TOP_UP', 'OUT', f.company.id, '5000.00']]);
+    // The account filter matches the account the money was paid from, not only the request's own account.
+    expect((await paidRegister({ dateBasis: 'paidAt', bankAccountId: f.company.id })).map((r) => r.id)).toEqual([e.id]);
   });
 });
 

@@ -214,6 +214,57 @@ report(
   }),
 );
 
+const movementTotals = z.object({
+  topUps: z.string(),
+  expenses: z.string(),
+  charges: z.string(),
+  moneyOut: z.string(),
+  moneyIn: z.string(),
+  net: z.string(),
+});
+report(
+  '/account-movements',
+  'Company account movements: money out (top-ups, company-account expenses, bank charges) and in (interest), paid only',
+  z.object({
+    totals: movementTotals,
+    accounts: z.array(movementTotals.extend({ accountId: z.string(), account: z.string(), bankName: z.string() })),
+    rows: z.array(
+      z.object({
+        id: z.string(),
+        referenceNo: z.string().nullable(),
+        date: z.string().datetime(),
+        account: z.string(),
+        accountId: z.string(),
+        requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']),
+        direction: z.enum(['IN', 'OUT']),
+        description: z.string(),
+        submittedBy: z.string(),
+        project: z.string().nullable(),
+        category: z.string(),
+        slipOrTxnNo: z.string().nullable(),
+        amount: z.string(),
+      }),
+    ),
+  }),
+  r.accountMovements,
+  (d) => ({
+    headers: ['Reference no.', 'Date', 'Company account', 'Type', 'Direction', 'Details', 'Category', 'Project', 'Raised by', 'Slip / Txn no.', 'Amount (LKR)'],
+    rows: d.rows.map((x) => [
+      x.referenceNo,
+      iso(new Date(x.date)),
+      x.account,
+      x.requestType === 'TOP_UP' ? 'Top-up' : x.requestType === 'EXPENSE' ? 'Expense' : 'Adjustment',
+      x.direction === 'OUT' ? 'Money out' : 'Money in',
+      x.description,
+      x.category,
+      x.project,
+      x.submittedBy,
+      x.slipOrTxnNo,
+      x.amount,
+    ]),
+  }),
+);
+
 export const reportsRoutes = m;
 
 // ── Director dashboard ──
