@@ -32,6 +32,7 @@ The admin user from `SEED_ADMIN_*` must change their password on first login.
 | `WEB_ORIGIN` | Web app origin (CORS + links in emails), e.g. `http://localhost:3000` |
 | `TRUST_PROXY` | Number of reverse-proxy hops in production (e.g. `1`) so rate limits and audit IPs are correct |
 | `R2_*` | Cloudflare R2 (private bucket). **Without R2 in development**, files are stored in `./.uploads` via signed local URLs |
+| `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN` | Email through the Gmail API over HTTPS. Takes priority over SMTP and works on hosts that block SMTP ports (Render free). Get the token with `npm run gmail:auth` |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` | Email through SMTP, e.g. Gmail with an App Password (default host smtp.gmail.com:465). Used when user and password are set |
 | `RESEND_API_KEY` | Email through Resend, used only when SMTP is not configured. With neither, emails are logged instead of sent (development) |
 | `MAIL_FROM`, `MAIL_REPLY_TO` | Sender (with Gmail it must be the Gmail address, or Gmail rewrites it) and optional reply-to address. Test with `npm run mail:test -- you@example.com` |

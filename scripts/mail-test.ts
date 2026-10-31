@@ -10,7 +10,7 @@ async function main() {
   const to = process.argv[2];
   if (!to) throw new Error('Usage: npm run mail:test -- someone@example.com');
   if (mailProvider === 'log')
-    throw new Error('No mail provider configured: set SMTP_USER and SMTP_PASS in .env');
+    throw new Error('No mail provider configured: set the GMAIL_* (or SMTP_*) variables in .env');
   const { html, text } = await renderEmail({
     heading: 'Test email',
     lines: [
@@ -20,7 +20,7 @@ async function main() {
   });
   await deliverMail({ to, subject: 'CIMES test email', html, text });
   console.log(
-    `Sent to ${to} via ${mailProvider} (${mailProvider === 'smtp' ? `${env.SMTP_HOST}:${env.SMTP_PORT}` : 'Resend'})`,
+    `Sent to ${to} via ${mailProvider}${mailProvider === 'smtp' ? ` (${env.SMTP_HOST}:${env.SMTP_PORT})` : ''}`,
   );
 }
 

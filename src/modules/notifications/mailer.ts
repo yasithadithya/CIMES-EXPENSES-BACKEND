@@ -3,6 +3,7 @@ import { Resend } from 'resend';
 import { env } from '../../config/env';
 import { logger } from '../../core/logger';
 import { getCompany } from '../settings';
+import { gmailApiConfigured, sendViaGmailApi } from './gmailApi';
 
 export interface MailMessage {
   to: string | string[];
@@ -11,9 +12,10 @@ export interface MailMessage {
   text?: string;
 }
 
-/** SMTP (e.g. Gmail + App Password) wins when configured; Resend is the fallback. */
+/** Gmail API (HTTPS) wins when configured, then SMTP (e.g. Gmail + App Password), then Resend. */
+const gmailApi = gmailApiConfigured();
 const smtp =
-  env.SMTP_USER && env.SMTP_PASS
+  !gmailApi && env.SMTP_USER && env.SMTP_PASS
     ? nodemailer.createTransport({
         host: env.SMTP_HOST,
         port: env.SMTP_PORT,
@@ -25,11 +27,28 @@ const smtp =
     : null;
 const resend = !smtp && env.RESEND_API_KEY ? new Resend(env.RESEND_API_KEY) : null;
 
-export const mailProvider: 'smtp' | 'resend' | 'log' = smtp ? 'smtp' : resend ? 'resend' : 'log';
+export const mailProvider: 'gmail-api' | 'smtp' | 'resend' | 'log' = gmailApi
+  ? 'gmail-api'
+  : smtp
+    ? 'smtp'
+    : resend
+      ? 'resend'
+      : 'log';
 
 /** Sends one email, throwing on failure. Used by sendMail and the mail:test script. */
 export async function deliverMail(msg: MailMessage): Promise<void> {
   const replyTo = env.MAIL_REPLY_TO;
+  if (gmailApi) {
+    await sendViaGmailApi({
+      from: env.MAIL_FROM,
+      to: msg.to,
+      subject: msg.subject,
+      html: msg.html,
+      ...(msg.text ? { text: msg.text } : {}),
+      ...(replyTo ? { replyTo } : {}),
+    });
+    return;
+  }
   if (smtp) {
     await smtp.sendMail({
       from: env.MAIL_FROM,

@@ -23,8 +23,11 @@ const envSchema = z
     R2_ACCESS_KEY_ID: optionalString,
     R2_SECRET_ACCESS_KEY: optionalString,
     R2_BUCKET: optionalString,
-    // Email: SMTP (e.g. Gmail with an App Password) is used when SMTP_USER and SMTP_PASS are set,
-    // otherwise Resend when RESEND_API_KEY is set. With neither, emails are only logged (development).
+    // Email, first match wins: Gmail API over HTTPS (GMAIL_*; works on hosts that block SMTP ports,
+    // e.g. Render free), then SMTP (SMTP_USER/SMTP_PASS), then Resend. With none, emails are only logged.
+    GMAIL_CLIENT_ID: optionalString,
+    GMAIL_CLIENT_SECRET: optionalString,
+    GMAIL_REFRESH_TOKEN: optionalString,
     SMTP_HOST: z.string().default('smtp.gmail.com'),
     SMTP_PORT: z.coerce.number().int().positive().default(465),
     SMTP_USER: optionalString,
@@ -50,11 +53,13 @@ const envSchema = z
       'VAPID_PRIVATE_KEY',
       'VAPID_SUBJECT',
     ] as const;
-    if (!(env.SMTP_USER && env.SMTP_PASS) && !env.RESEND_API_KEY) {
+    const gmail = env.GMAIL_CLIENT_ID && env.GMAIL_CLIENT_SECRET && env.GMAIL_REFRESH_TOKEN;
+    if (!gmail && !(env.SMTP_USER && env.SMTP_PASS) && !env.RESEND_API_KEY) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        path: ['SMTP_USER'],
-        message: 'Set SMTP_USER and SMTP_PASS (or RESEND_API_KEY) in production',
+        path: ['GMAIL_REFRESH_TOKEN'],
+        message:
+          'Configure email in production: GMAIL_CLIENT_ID/SECRET/REFRESH_TOKEN, SMTP_USER/SMTP_PASS or RESEND_API_KEY',
       });
     }
     for (const key of required) {
