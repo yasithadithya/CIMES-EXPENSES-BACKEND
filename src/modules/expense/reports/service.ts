@@ -1,6 +1,7 @@
 import { Prisma, type ExpenseStatus } from '@prisma/client';
 import type { AuthContext } from '../../../core/auth';
 import { prisma } from '../../../core/db';
+import { PAID_FROM_PAYMENT_ACCOUNT } from '../accounts/service';
 import { pendingForApprover } from '../expenses/service';
 
 export const SPEND_STATUSES: ExpenseStatus[] = ['APPROVED', 'PAID'];
@@ -23,12 +24,16 @@ export interface ReportFilters {
   status?: ExpenseStatus[];
   projectId?: string;
   categoryId?: string;
-  /** When omitted, spend reports use SPEND_WHERE. */
+  /** Spend reports always stay within SPEND_WHERE; this narrows further (e.g. only bank charges). */
   requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
   paymentSource?: 'USER_ACCOUNT' | 'MAIN_ACCOUNT';
   bankAccountId?: string;
   scope?: 'PROJECT' | 'GENERAL';
   submittedById?: string;
+  /** Adjustments report: DEBIT = bank charges (money out), CREDIT = interest and credits (money in). */
+  direction?: 'DEBIT' | 'CREDIT';
+  /** Bank reports: office (USER) or company (COMPANY) accounts only. */
+  accountType?: 'USER' | 'COMPANY';
 }
 
 const ZERO = new Prisma.Decimal(0);
@@ -44,7 +49,8 @@ function colomboEnd(date: string): Date {
 
 export function buildWhere(f: ReportFilters, defaultStatuses?: ExpenseStatus[], spendOnly = false): Prisma.ExpenseWhereInput {
   const and: Prisma.ExpenseWhereInput[] = [];
-  if (spendOnly && !f.requestType) and.push(SPEND_WHERE);
+  // Always, so that filtering by "Adjustment" never counts interest (credit adjustments) as spend.
+  if (spendOnly) and.push(SPEND_WHERE);
   if (f.paymentSource) and.push({ paymentSource: f.paymentSource });
   // The request's own account (office account, top-up target, adjusted account) or the account it was paid from
   // (company-account expenses and top-ups have the paying company account only on the payment).
@@ -277,16 +283,22 @@ export async function paidRegister(f: ReportFilters) {
   }));
 }
 
-/** Posted adjustments (bank charges = debit, interest = credit) with totals per direction. */
+/**
+ * Posted adjustments (bank charges = debit / money out, interest and other credits = credit / money in)
+ * with totals per direction. `direction` limits it to one side; `accountType` to office or company accounts.
+ * Dated by the bank statement date unless the payment (posting) date is asked for.
+ */
 export async function adjustments(f: ReportFilters) {
   const rows = await prisma.expense.findMany({
     where: {
       AND: [
-        buildWhere({ ...f, requestType: 'ADJUSTMENT', status: ['PAID'], dateBasis: f.dateBasis === 'expenseDate' ? 'expenseDate' : 'paidAt' }),
+        buildWhere({ ...f, requestType: 'ADJUSTMENT', status: ['PAID'], dateBasis: f.dateBasis === 'paidAt' ? 'paidAt' : 'expenseDate' }),
+        ...(f.direction ? [{ adjustmentDirection: f.direction }] : []),
+        ...(f.accountType ? [{ bankAccount: { is: { type: f.accountType } } }] : []),
       ],
     },
-    include: listInclude,
-    orderBy: { expenseDate: 'desc' },
+    include: { ...listInclude, bankAccount: { select: { name: true, accountNumber: true, type: true } } },
+    orderBy: [{ expenseDate: 'desc' }, { createdAt: 'desc' }],
   });
   const names = await submitterNames(rows.map((r) => r.submittedById));
   let debit = ZERO;
@@ -299,7 +311,7 @@ export async function adjustments(f: ReportFilters) {
       referenceNo: r.referenceNo,
       statementDate: r.expenseDate.toISOString().slice(0, 10),
       account: r.bankAccount ? `${r.bankAccount.name} (${r.bankAccount.accountNumber})` : '',
-      accountType: r.paymentSource === 'USER_ACCOUNT' ? ('USER' as const) : ('COMPANY' as const),
+      accountType: r.bankAccount?.type ?? (r.paymentSource === 'USER_ACCOUNT' ? ('USER' as const) : ('COMPANY' as const)),
       direction: r.adjustmentDirection ?? 'DEBIT',
       category: r.category.name,
       description: r.description,
@@ -310,93 +322,157 @@ export async function adjustments(f: ReportFilters) {
   return { totals: { debit: money(debit), credit: money(credit), net: money(credit.minus(debit)) }, rows: lines };
 }
 
+/** Colombo calendar day (YYYY-MM-DD) of a timestamp. */
+function colomboDay(d: Date): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(d);
+}
+
+type MovementKind = 'TOP_UP_IN' | 'TOP_UP_OUT' | 'EXPENSE' | 'CREDIT' | 'CHARGE';
+
 /**
- * Money in and out of company accounts (posted only). Unlike the spend reports this includes top-ups:
- * a top-up is money leaving a company account, even though it only becomes spend when the staff member uses it.
- * The account is the one the money actually moved on: the payment's account for expenses and top-ups,
- * the adjusted account for adjustments.
+ * Account balances for a period, for office and company accounts: balance at the start of the period
+ * (opening balance + everything posted before it), money in, money out, and the closing balance,
+ * plus every movement in the period.
+ *
+ * Money moves on the account where it actually moved:
+ * - a top-up is money out of the company account it was paid from and money in to the office account;
+ * - an expense is money out of the office account it was paid from, or the company account Finance paid it from;
+ * - an adjustment is money in (interest, credits) or out (bank charges) of the adjusted account.
+ * Adjustments are dated by the bank statement date; payments by the payment date. Paid/posted money only.
  */
-export async function accountMovements(f: ReportFilters) {
-  const company: Prisma.BankAccountWhereInput = { type: 'COMPANY', ...(f.bankAccountId ? { id: f.bankAccountId } : {}) };
-  const accountSelect = { id: true, name: true, bankName: true, accountNumber: true } as const;
-  const [rows, accounts] = await Promise.all([
-    prisma.expense.findMany({
-      where: {
-        AND: [
-          buildWhere({ ...f, status: ['PAID'], paymentSource: undefined, bankAccountId: undefined }),
-          {
-            OR: [
-              { requestType: { in: ['EXPENSE', 'TOP_UP'] }, payment: { is: { bankAccount: { is: company } } } },
-              { requestType: 'ADJUSTMENT', bankAccount: { is: company } },
-            ],
-          },
-        ],
-      },
-      include: {
-        project: { select: { code: true } },
-        category: { select: { name: true } },
-        bankAccount: { select: accountSelect },
-        payment: { include: { bankAccount: { select: accountSelect } } },
-      },
-      orderBy: { paidAt: 'desc' },
-    }),
-    prisma.bankAccount.findMany({ where: { ...company, isActive: true }, select: accountSelect, orderBy: { name: 'asc' } }),
-  ]);
-  const names = await submitterNames(rows.map((r) => r.submittedById));
-
-  type Account = { id: string; name: string; bankName: string; accountNumber: string };
-  const label = (a: Account) => `${a.name} (${a.accountNumber})`;
-  const newBucket = () => ({ topUps: ZERO, expenses: ZERO, charges: ZERO, moneyIn: ZERO });
-  const buckets = new Map<string, { account: Account; t: ReturnType<typeof newBucket> }>();
-  for (const a of accounts) buckets.set(a.id, { account: a, t: newBucket() });
-  const all = newBucket();
-
-  const lines = rows.flatMap((r) => {
-    const account = r.requestType === 'ADJUSTMENT' ? r.bankAccount : r.payment?.bankAccount;
-    if (!account) return [];
-    let b = buckets.get(account.id);
-    if (!b) buckets.set(account.id, (b = { account, t: newBucket() }));
-    const key =
-      r.requestType === 'TOP_UP' ? 'topUps' : r.requestType === 'EXPENSE' ? 'expenses' : r.adjustmentDirection === 'CREDIT' ? 'moneyIn' : 'charges';
-    b.t[key] = b.t[key].plus(r.amount);
-    all[key] = all[key].plus(r.amount);
-    return [
-      {
-        id: r.id,
-        referenceNo: r.referenceNo,
-        date: (r.requestType === 'ADJUSTMENT' ? r.expenseDate : (r.payment?.paidAt ?? r.paidAt ?? r.expenseDate)).toISOString(),
-        account: label(account),
-        accountId: account.id,
-        requestType: r.requestType,
-        direction: key === 'moneyIn' ? ('IN' as const) : ('OUT' as const),
-        description:
-          r.requestType === 'TOP_UP' && r.bankAccount ? `Top-up → ${r.bankAccount.name} (${r.bankAccount.accountNumber})` : `${r.payeeName} · ${r.description}`,
-        submittedBy: names.get(r.submittedById) ?? 'Unknown',
-        project: r.project?.code ?? null,
-        category: r.category.name,
-        slipOrTxnNo: r.payment?.slipOrTxnNo ?? null,
-        amount: r.amount.toFixed(2),
-      },
-    ];
+export async function accountBalances(f: ReportFilters) {
+  const accountSelect = { id: true, type: true, name: true, bankName: true, accountNumber: true, openingBalance: true, isActive: true } as const;
+  const accounts = await prisma.bankAccount.findMany({
+    where: { ...(f.accountType ? { type: f.accountType } : {}), ...(f.bankAccountId ? { id: f.bankAccountId } : {}) },
+    select: accountSelect,
+    orderBy: [{ type: 'desc' }, { name: 'asc' }],
   });
+  const ids = accounts.map((a) => a.id);
+  const expenses = ids.length
+    ? await prisma.expense.findMany({
+        where: {
+          status: 'PAID',
+          OR: [{ bankAccountId: { in: ids } }, { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: { in: ids } } } }] }],
+        },
+        include: {
+          project: { select: { code: true } },
+          category: { select: { name: true } },
+          bankAccount: { select: { id: true, name: true, accountNumber: true } },
+          payment: { select: { bankAccountId: true, paidAt: true, slipOrTxnNo: true } },
+        },
+      })
+    : [];
+  const names = await submitterNames(expenses.map((r) => r.submittedById));
 
-  const shape = (t: ReturnType<typeof newBucket>) => {
-    const out = t.topUps.plus(t.expenses).plus(t.charges);
-    return {
-      topUps: money(t.topUps),
-      expenses: money(t.expenses),
-      charges: money(t.charges),
-      moneyOut: money(out),
-      moneyIn: money(t.moneyIn),
-      net: money(t.moneyIn.minus(out)),
-    };
+  const newBucket = () => ({ before: ZERO, moneyIn: ZERO, moneyOut: ZERO, active: false });
+  const buckets = new Map(accounts.map((a) => [a.id, newBucket()]));
+  const label = (a: { name: string; accountNumber: string }) => `${a.name} (${a.accountNumber})`;
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+
+  type Row = {
+    id: string;
+    referenceNo: string | null;
+    date: string;
+    accountId: string;
+    account: string;
+    accountType: 'USER' | 'COMPANY';
+    kind: MovementKind;
+    direction: 'IN' | 'OUT';
+    description: string;
+    category: string;
+    project: string | null;
+    submittedBy: string;
+    slipOrTxnNo: string | null;
+    amount: string;
   };
+  const rows: Row[] = [];
+
+  for (const e of expenses) {
+    const legs: { accountId: string; kind: MovementKind; day: string }[] = [];
+    const paidDay = colomboDay(e.payment?.paidAt ?? e.paidAt ?? e.expenseDate);
+    if (e.bankAccountId && byId.has(e.bankAccountId)) {
+      if (e.requestType === 'ADJUSTMENT') {
+        legs.push({ accountId: e.bankAccountId, kind: e.adjustmentDirection === 'CREDIT' ? 'CREDIT' : 'CHARGE', day: e.expenseDate.toISOString().slice(0, 10) });
+      } else {
+        legs.push({ accountId: e.bankAccountId, kind: e.requestType === 'TOP_UP' ? 'TOP_UP_IN' : 'EXPENSE', day: paidDay });
+      }
+    }
+    const from = e.payment?.bankAccountId;
+    const paidFromPaymentAccount = e.requestType !== 'ADJUSTMENT' && !(e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT');
+    if (from && from !== e.bankAccountId && paidFromPaymentAccount && byId.has(from)) {
+      legs.push({ accountId: from, kind: e.requestType === 'TOP_UP' ? 'TOP_UP_OUT' : 'EXPENSE', day: paidDay });
+    }
+
+    for (const leg of legs) {
+      if (f.to && leg.day > f.to) continue;
+      const b = buckets.get(leg.accountId)!;
+      const into = leg.kind === 'TOP_UP_IN' || leg.kind === 'CREDIT';
+      if (f.from && leg.day < f.from) {
+        b.before = into ? b.before.plus(e.amount) : b.before.minus(e.amount);
+        continue;
+      }
+      b.active = true;
+      if (into) b.moneyIn = b.moneyIn.plus(e.amount);
+      else b.moneyOut = b.moneyOut.plus(e.amount);
+      const acct = byId.get(leg.accountId)!;
+      rows.push({
+        id: e.id,
+        referenceNo: e.referenceNo,
+        date: leg.day,
+        accountId: acct.id,
+        account: label(acct),
+        accountType: acct.type,
+        kind: leg.kind,
+        direction: into ? 'IN' : 'OUT',
+        description:
+          leg.kind === 'TOP_UP_OUT' && e.bankAccount
+            ? `Top-up to ${label(e.bankAccount)}`
+            : leg.kind === 'EXPENSE'
+              ? `${e.payeeName} · ${e.description}`
+              : e.description,
+        category: e.category.name,
+        project: e.project?.code ?? null,
+        submittedBy: names.get(e.submittedById) ?? 'Unknown',
+        slipOrTxnNo: e.payment?.slipOrTxnNo ?? null,
+        amount: e.amount.toFixed(2),
+      });
+    }
+  }
+  rows.sort((a, b) => b.date.localeCompare(a.date) || (b.referenceNo ?? '').localeCompare(a.referenceNo ?? ''));
+
+  const total = { opening: ZERO, moneyIn: ZERO, moneyOut: ZERO };
+  const lines = accounts
+    // Inactive accounts only when something happened on them or they still hold money.
+    .filter((a) => {
+      const b = buckets.get(a.id)!;
+      return a.isActive || b.active || !a.openingBalance.plus(b.before).isZero();
+    })
+    .map((a) => {
+      const b = buckets.get(a.id)!;
+      const opening = a.openingBalance.plus(b.before);
+      total.opening = total.opening.plus(opening);
+      total.moneyIn = total.moneyIn.plus(b.moneyIn);
+      total.moneyOut = total.moneyOut.plus(b.moneyOut);
+      return {
+        accountId: a.id,
+        account: label(a),
+        accountType: a.type,
+        bankName: a.bankName,
+        opening: money(opening),
+        moneyIn: money(b.moneyIn),
+        moneyOut: money(b.moneyOut),
+        closing: money(opening.plus(b.moneyIn).minus(b.moneyOut)),
+      };
+    });
   return {
-    totals: shape(all),
-    accounts: [...buckets.values()]
-      .sort((a, b) => a.account.name.localeCompare(b.account.name))
-      .map(({ account, t }) => ({ accountId: account.id, account: label(account), bankName: account.bankName, ...shape(t) })),
-    rows: lines,
+    totals: {
+      opening: money(total.opening),
+      moneyIn: money(total.moneyIn),
+      moneyOut: money(total.moneyOut),
+      closing: money(total.opening.plus(total.moneyIn).minus(total.moneyOut)),
+    },
+    accounts: lines,
+    rows,
   };
 }
 

@@ -8,13 +8,24 @@ import { recordAudit, type AuditActor } from '../../audit';
  * Office (USER) and company (COMPANY) bank accounts.
  *
  * Balance of an account = opening balance
- *   + paid top-ups − paid expenses − posted debit adjustments + posted credit adjustments.
+ *   + paid top-ups received − paid expenses − posted debit adjustments + posted credit adjustments
+ *   − payments made from it (company accounts: company-account expenses and top-ups sent to office accounts).
  * "Committed" = expenses and debit adjustments still pending approval or approved but not yet paid.
  * Available = balance − committed (what a new expense is checked against).
  */
 
 const ZERO = new Prisma.Decimal(0);
 const OPEN: ('PENDING_APPROVAL' | 'APPROVED')[] = ['PENDING_APPROVAL', 'APPROVED'];
+
+/**
+ * Paid requests whose money left the account stored on the payment (company-account expenses and top-ups).
+ * Office-account expenses also store their account on the payment, but they are already counted
+ * through Expense.bankAccountId, so they are left out.
+ */
+export const PAID_FROM_PAYMENT_ACCOUNT: Prisma.ExpenseWhereInput = {
+  status: 'PAID',
+  NOT: { requestType: 'EXPENSE', paymentSource: 'USER_ACCOUNT' },
+};
 
 export interface AccountTotals {
   balance: Prisma.Decimal;
@@ -90,6 +101,18 @@ export async function computeTotals(db: Db, accounts: Pick<BankAccount, 'id' | '
       t.committed = t.committed.plus(sum);
     }
   }
+  const paidOut = await db.payment.groupBy({
+    by: ['bankAccountId'],
+    where: {
+      bankAccountId: { in: accounts.map((a) => a.id) },
+      expense: { is: { ...PAID_FROM_PAYMENT_ACCOUNT, ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}) } },
+    },
+    _sum: { amount: true },
+  });
+  for (const g of paidOut) {
+    const t = g.bankAccountId ? result.get(g.bankAccountId) : undefined;
+    if (t) t.balance = t.balance.minus(g._sum.amount ?? ZERO);
+  }
   return result;
 }
 
@@ -124,8 +147,8 @@ export async function list(filter: { type?: BankAccountType; isActive?: boolean 
     include: holderInclude,
     orderBy: [{ type: 'asc' }, { isActive: 'desc' }, { name: 'asc' }],
   });
-  const totals = await computeTotals(prisma, rows.filter((r) => r.type === 'USER'));
-  return rows.map((r) => ({ ...toDto(r), totals: r.type === 'USER' ? totalsDto(r, totals.get(r.id)) : null }));
+  const totals = await computeTotals(prisma, rows);
+  return rows.map((r) => ({ ...toDto(r), totals: totalsDto(r, totals.get(r.id)) }));
 }
 
 /** Compact list for pickers (active accounts only). */
@@ -156,7 +179,11 @@ export async function mine(userId: string) {
   return { ...toDto(a), totals: totalsDto(a, totals.get(a.id)) };
 }
 
-/** Account summary + ledger (USER accounts) for holders and for account.view.all / account.manage. */
+/**
+ * Account summary + ledger for holders and for account.view.all / account.manage.
+ * Office accounts: top-ups received, expenses and adjustments. Company accounts: adjustments, plus the
+ * company-account expenses and top-ups paid from them.
+ */
 export async function detail(auth: AuthContext, id: string) {
   const a = await prisma.bankAccount.findUnique({ where: { id }, include: holderInclude });
   if (!a || (!canSeeAll(auth) && !(await isHolder(prisma, id, auth.user.id)))) throw new NotFoundError('Account not found');
@@ -164,8 +191,11 @@ export async function detail(auth: AuthContext, id: string) {
 
   const [posted, open] = await Promise.all([
     prisma.expense.findMany({
-      where: { bankAccountId: id, status: 'PAID' },
-      include: { category: { select: { name: true } } },
+      where: {
+        status: 'PAID',
+        OR: [{ bankAccountId: id }, { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: id } } }] }],
+      },
+      include: { category: { select: { name: true } }, bankAccount: { select: { name: true, accountNumber: true } } },
       orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }],
     }),
     prisma.expense.findMany({
@@ -182,7 +212,9 @@ export async function detail(auth: AuthContext, id: string) {
 
   let running = a.openingBalance;
   const entries = posted.map((e) => {
-    const credit = e.requestType === 'TOP_UP' || (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT');
+    // A top-up is money in for the office account it went to, money out for the company account it was paid from.
+    const own = e.bankAccountId === id;
+    const credit = own && (e.requestType === 'TOP_UP' || (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT'));
     running = credit ? running.plus(e.amount) : running.minus(e.amount);
     return {
       id: e.id,
@@ -191,7 +223,7 @@ export async function detail(auth: AuthContext, id: string) {
       requestType: e.requestType,
       adjustmentDirection: e.adjustmentDirection,
       category: e.category.name,
-      description: e.description,
+      description: !own && e.requestType === 'TOP_UP' && e.bankAccount ? `Top-up to ${e.bankAccount.name} (${e.bankAccount.accountNumber})` : e.description,
       payeeName: e.payeeName,
       submittedBy: names.get(e.submittedById) ?? 'Unknown',
       debit: credit ? null : e.amount.toFixed(2),

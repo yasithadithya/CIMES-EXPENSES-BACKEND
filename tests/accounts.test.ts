@@ -4,7 +4,7 @@ import { registerModules } from '../src/bootstrap';
 import * as accounts from '../src/modules/expense/accounts/service';
 import * as expenses from '../src/modules/expense/expenses/service';
 import { recordPayment } from '../src/modules/expense/payments/service';
-import { accountMovements, byCategory, paidRegister, unpaid } from '../src/modules/expense/reports/service';
+import { accountBalances, adjustments, byCategory, paidRegister, unpaid } from '../src/modules/expense/reports/service';
 import { authFor, expenseInput, makeRole, makeUser, prisma, standardFixture } from './helpers';
 
 type Base = Awaited<ReturnType<typeof standardFixture>>;
@@ -161,12 +161,13 @@ describe('top-ups', () => {
     expect(report).toEqual([]);
   });
 
-  it('paid top-ups show as money out of the company account they were paid from', async () => {
+  it('paid top-ups move money from the company account to the office account', async () => {
+    await prisma.bankAccount.update({ where: { id: f.company.id }, data: { openingBalance: '100000' } });
     const fin = await authFor(f.fin.id);
     let e = await expenses.create(fin, topUp('5000', f.office.id));
     e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
     // Approved but not yet paid: nothing has left the account.
-    expect((await accountMovements({ dateBasis: 'paidAt' })).totals.moneyOut).toBe('0.00');
+    expect((await accountBalances({ dateBasis: 'paidAt', accountType: 'COMPANY' })).totals.moneyOut).toBe('0.00');
     await recordPayment(fin, e.id, { version: e.version, paidAt: new Date().toISOString(), bankAccountId: f.company.id, slipOrTxnNo: 'TX3', amount: '5000' });
 
     // An office-account expense is not company-account money.
@@ -175,10 +176,34 @@ describe('top-ups', () => {
     own1 = await expenses.approvalAction(await authFor(f.d1.id), own1.id, 'approve', own1.version);
     await recordPayment(staff, own1.id, { version: own1.version, paidAt: new Date().toISOString(), slipOrTxnNo: 'TX4', amount: '700' });
 
-    const m = await accountMovements({ dateBasis: 'paidAt' });
-    expect(m.totals).toMatchObject({ topUps: '5000.00', expenses: '0.00', moneyOut: '5000.00', net: '-5000.00' });
-    expect(m.accounts).toEqual([expect.objectContaining({ accountId: f.company.id, topUps: '5000.00' })]);
-    expect(m.rows.map((r) => [r.requestType, r.direction, r.accountId, r.amount])).toEqual([['TOP_UP', 'OUT', f.company.id, '5000.00']]);
+    // A company-account expense paid by Finance.
+    let main = await expenses.create(staff, { ...expenseInput(f.category.id, '1200'), paymentSource: 'MAIN_ACCOUNT' as const, submit: true });
+    main = await expenses.approvalAction(await authFor(f.d1.id), main.id, 'approve', main.version);
+    await recordPayment(fin, main.id, { version: main.version, paidAt: new Date().toISOString(), bankAccountId: f.company.id, slipOrTxnNo: 'TX5', amount: '1200' });
+
+    const list = await accounts.list({});
+    const bal = (id: string) => list.find((a) => a.id === id)!.totals.balance;
+    expect(bal(f.company.id)).toBe('93800.00');
+    expect(bal(f.office.id)).toBe('14300.00');
+    const ledger = await accounts.detail(fin, f.company.id);
+    expect(ledger.entries.map((x) => [x.debit, x.credit, x.balance])).toEqual([
+      ['5000.00', null, '95000.00'],
+      ['1200.00', null, '93800.00'],
+    ]);
+
+    const m = await accountBalances({ dateBasis: 'paidAt' });
+    expect(m.accounts.map((a) => [a.accountId, a.opening, a.moneyIn, a.moneyOut, a.closing])).toEqual([
+      [f.office.id, '10000.00', '5000.00', '700.00', '14300.00'],
+      [f.company.id, '100000.00', '0.00', '6200.00', '93800.00'],
+    ]);
+    const companyRows = m.rows.filter((r) => r.accountId === f.company.id).map((r) => [r.kind, r.amount]);
+    expect(companyRows.sort()).toEqual([
+      ['EXPENSE', '1200.00'],
+      ['TOP_UP_OUT', '5000.00'],
+    ]);
+    // A period starting tomorrow carries everything into the opening balance.
+    const tomorrow = new Date(Date.now() + 86_400_000 + 5.5 * 3_600_000).toISOString().slice(0, 10);
+    expect((await accountBalances({ dateBasis: 'paidAt', from: tomorrow })).totals).toMatchObject({ opening: '108100.00', moneyIn: '0.00', closing: '108100.00' });
     // The account filter matches the account the money was paid from, not only the request's own account.
     expect((await paidRegister({ dateBasis: 'paidAt', bankAccountId: f.company.id })).map((r) => r.id)).toEqual([e.id]);
   });
@@ -213,6 +238,13 @@ describe('adjustments', () => {
     const credit = await expenses.create(staff, adjustment('CREDIT', f.interest.id, [(await proofFile(f.staff.id)).id]));
     await expenses.approvalAction(await authFor(f.d1.id), credit.id, 'approve', credit.version);
     expect(await totals()).toMatchObject({ balance: '10000.00', committed: '0.00' });
+
+    // Money in (interest) has its own report and never counts as spend, even when filtering by adjustments.
+    const moneyIn = await adjustments({ dateBasis: 'expenseDate', direction: 'CREDIT' });
+    expect(moneyIn.rows.map((r) => [r.id, r.direction, r.accountType])).toEqual([[credit.id, 'CREDIT', 'USER']]);
+    expect(moneyIn.totals).toMatchObject({ credit: '150.00', debit: '0.00' });
+    expect((await adjustments({ dateBasis: 'expenseDate', accountType: 'COMPANY' })).rows).toEqual([]);
+    expect((await byCategory({ dateBasis: 'expenseDate', requestType: 'ADJUSTMENT' })).map((c) => [c.code, c.total])).toEqual([['BANK-CHG', '150.00']]);
 
     const ledger = await accounts.detail(staff, f.office.id);
     expect(ledger.entries.map((x) => [x.debit, x.credit, x.balance])).toEqual([

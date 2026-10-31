@@ -23,6 +23,10 @@ const filters = z.object({
   bankAccountId: z.string().uuid().optional(),
   scope: z.enum(['PROJECT', 'GENERAL']).optional(),
   submittedById: z.string().uuid().optional(),
+  /** Adjustments: DEBIT = bank charges (money out), CREDIT = interest and credits (money in) */
+  direction: z.enum(['DEBIT', 'CREDIT']).optional(),
+  /** Bank reports: office (USER) or company (COMPANY) accounts only */
+  accountType: z.enum(['USER', 'COMPANY']).optional(),
   format: z.enum(['json', 'csv']).default('json'),
 });
 
@@ -214,54 +218,60 @@ report(
   }),
 );
 
-const movementTotals = z.object({
-  topUps: z.string(),
-  expenses: z.string(),
-  charges: z.string(),
-  moneyOut: z.string(),
-  moneyIn: z.string(),
-  net: z.string(),
-});
+const KIND_LABEL = {
+  TOP_UP_IN: 'Top-up received',
+  TOP_UP_OUT: 'Top-up sent',
+  EXPENSE: 'Expense',
+  CREDIT: 'Interest / credit',
+  CHARGE: 'Bank charge',
+} as const;
+const balanceLine = z.object({ opening: z.string(), moneyIn: z.string(), moneyOut: z.string(), closing: z.string() });
 report(
-  '/account-movements',
-  'Company account movements: money out (top-ups, company-account expenses, bank charges) and in (interest), paid only',
+  '/account-balances',
+  'Account balances: balance at the start of the period, money in, money out and closing balance per office and company account, with every movement (paid/posted only)',
   z.object({
-    totals: movementTotals,
-    accounts: z.array(movementTotals.extend({ accountId: z.string(), account: z.string(), bankName: z.string() })),
+    totals: balanceLine,
+    accounts: z.array(balanceLine.extend({ accountId: z.string(), account: z.string(), accountType: z.enum(['USER', 'COMPANY']), bankName: z.string() })),
     rows: z.array(
       z.object({
         id: z.string(),
         referenceNo: z.string().nullable(),
-        date: z.string().datetime(),
-        account: z.string(),
+        date: z.string(),
         accountId: z.string(),
-        requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']),
+        account: z.string(),
+        accountType: z.enum(['USER', 'COMPANY']),
+        kind: z.enum(['TOP_UP_IN', 'TOP_UP_OUT', 'EXPENSE', 'CREDIT', 'CHARGE']),
         direction: z.enum(['IN', 'OUT']),
         description: z.string(),
-        submittedBy: z.string(),
-        project: z.string().nullable(),
         category: z.string(),
+        project: z.string().nullable(),
+        submittedBy: z.string(),
         slipOrTxnNo: z.string().nullable(),
         amount: z.string(),
       }),
     ),
   }),
-  r.accountMovements,
+  r.accountBalances,
   (d) => ({
-    headers: ['Reference no.', 'Date', 'Company account', 'Type', 'Direction', 'Details', 'Category', 'Project', 'Raised by', 'Slip / Txn no.', 'Amount (LKR)'],
-    rows: d.rows.map((x) => [
-      x.referenceNo,
-      iso(new Date(x.date)),
-      x.account,
-      x.requestType === 'TOP_UP' ? 'Top-up' : x.requestType === 'EXPENSE' ? 'Expense' : 'Adjustment',
-      x.direction === 'OUT' ? 'Money out' : 'Money in',
-      x.description,
-      x.category,
-      x.project,
-      x.submittedBy,
-      x.slipOrTxnNo,
-      x.amount,
-    ]),
+    headers: ['Account', 'Account type', 'Bank', 'Opening (LKR)', 'Money in (LKR)', 'Money out (LKR)', 'Closing (LKR)', '', 'Reference no.', 'Date', 'Account', 'Movement', 'Details', 'Category', 'Project', 'Raised by', 'Slip / Txn no.', 'In (LKR)', 'Out (LKR)'],
+    rows: [
+      ...d.accounts.map((a) => [a.account, a.accountType === 'USER' ? 'Office' : 'Company', a.bankName, a.opening, a.moneyIn, a.moneyOut, a.closing]),
+      ['Total', '', '', d.totals.opening, d.totals.moneyIn, d.totals.moneyOut, d.totals.closing],
+      ...d.rows.map((x) => [
+        '', '', '', '', '', '', '', '',
+        x.referenceNo,
+        x.date,
+        x.account,
+        KIND_LABEL[x.kind],
+        x.description,
+        x.category,
+        x.project,
+        x.submittedBy,
+        x.slipOrTxnNo,
+        x.direction === 'IN' ? x.amount : '',
+        x.direction === 'OUT' ? x.amount : '',
+      ]),
+    ],
   }),
 );
 

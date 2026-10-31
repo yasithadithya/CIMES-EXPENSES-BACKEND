@@ -30,7 +30,7 @@ export const accountSchema = z.object({
 
 export const totalsSchema = z.object({
   openingBalance: z.string(),
-  /** Opening balance + paid top-ups − paid expenses ± posted adjustments */
+  /** Opening balance + paid top-ups received − paid expenses ± posted adjustments − payments made from the account */
   balance: z.string(),
   /** Expenses / debit adjustments pending approval or approved but not yet paid */
   committed: z.string(),
@@ -56,10 +56,10 @@ const VIEW_ACCESS = { any: ['account.view.all', 'account.manage'] } as const;
 m.route({
   method: 'get',
   path: '/',
-  summary: 'List bank accounts with holders (and balances for office accounts)',
+  summary: 'List bank accounts with holders and balances',
   access: { any: [...VIEW_ACCESS.any] },
   query: z.object({ type: accountType.optional(), isActive: queryBoolean.optional() }),
-  response: z.array(accountSchema.extend({ totals: totalsSchema.nullable() })),
+  response: z.array(accountSchema.extend({ totals: totalsSchema })),
   handler: async ({ res, query }) => ok(res, await accounts.list(query)),
 });
 
