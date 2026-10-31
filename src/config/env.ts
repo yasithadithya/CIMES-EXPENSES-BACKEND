@@ -23,8 +23,15 @@ const envSchema = z
     R2_ACCESS_KEY_ID: optionalString,
     R2_SECRET_ACCESS_KEY: optionalString,
     R2_BUCKET: optionalString,
+    // Email: SMTP (e.g. Gmail with an App Password) is used when SMTP_USER and SMTP_PASS are set,
+    // otherwise Resend when RESEND_API_KEY is set. With neither, emails are only logged (development).
+    SMTP_HOST: z.string().default('smtp.gmail.com'),
+    SMTP_PORT: z.coerce.number().int().positive().default(465),
+    SMTP_USER: optionalString,
+    SMTP_PASS: optionalString,
     RESEND_API_KEY: optionalString,
     MAIL_FROM: z.string().min(3).default('CIMES <no-reply@example.com>'),
+    MAIL_REPLY_TO: optionalString,
     VAPID_PUBLIC_KEY: optionalString,
     VAPID_PRIVATE_KEY: optionalString,
     VAPID_SUBJECT: optionalString,
@@ -39,14 +46,24 @@ const envSchema = z
       'R2_ACCESS_KEY_ID',
       'R2_SECRET_ACCESS_KEY',
       'R2_BUCKET',
-      'RESEND_API_KEY',
       'VAPID_PUBLIC_KEY',
       'VAPID_PRIVATE_KEY',
       'VAPID_SUBJECT',
     ] as const;
+    if (!(env.SMTP_USER && env.SMTP_PASS) && !env.RESEND_API_KEY) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SMTP_USER'],
+        message: 'Set SMTP_USER and SMTP_PASS (or RESEND_API_KEY) in production',
+      });
+    }
     for (const key of required) {
       if (!env[key]) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `${key} is required in production` });
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `${key} is required in production`,
+        });
       }
     }
   });
