@@ -45,6 +45,12 @@ export const moneyInputAllowZero = z
   .transform((v) => (typeof v === 'number' ? v.toString() : v.trim()))
   .refine((s) => /^\d{1,12}(\.\d{1,2})?$/.test(s), 'Amount must be a number with at most 2 decimals');
 
+/** Money that may be negative (e.g. an opening balance on an overdrawn or loan-linked account). */
+export const moneyInputSigned = z
+  .union([z.number(), z.string()])
+  .transform((v) => (typeof v === 'number' ? v.toString() : v.trim()))
+  .refine((s) => /^-?\d{1,12}(\.\d{1,2})?$/.test(s), 'Amount must be a number with at most 2 decimals');
+
 export const dateOnly = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be YYYY-MM-DD')

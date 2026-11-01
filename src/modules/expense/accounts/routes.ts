@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { createModuleRouter, created, dateOnly, idParams, moneyInputAllowZero, ok, queryBoolean } from '../../../core/http';
+import { createModuleRouter, created, dateOnly, idParams, moneyInputSigned, ok, queryBoolean } from '../../../core/http';
 import { actorFrom } from '../../audit';
 import * as accounts from './service';
 
@@ -46,7 +46,7 @@ const accountBody = z.object({
   branch: z.string().trim().max(100).nullable().optional(),
   accountNumber: z.string().trim().min(3).max(40),
   accountName: z.string().trim().min(2).max(150),
-  openingBalance: moneyInputAllowZero.default('0'),
+  openingBalance: moneyInputSigned.default('0'),
   openingDate: dateOnly,
   notes: z.string().trim().max(500).nullable().optional(),
 });
