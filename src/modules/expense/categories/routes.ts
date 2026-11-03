@@ -74,7 +74,8 @@ m.route({
     })
     .refine((v) => Object.keys(v).length > 0, 'Nothing to update'),
   response: categorySchema,
-  handler: async ({ res, params, body, auth }) => ok(res, await categories.update(params.id, body, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await categories.update(params.id, body, actorFrom(auth))),
 });
 
 m.route({
@@ -86,7 +87,8 @@ m.route({
   body: z.object({ isActive: z.boolean() }),
   response: categorySchema,
   status: 200,
-  handler: async ({ res, params, body, auth }) => ok(res, await categories.setActive(params.id, body.isActive, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await categories.setActive(params.id, body.isActive, actorFrom(auth))),
 });
 
 export const categoriesRoutes = m;

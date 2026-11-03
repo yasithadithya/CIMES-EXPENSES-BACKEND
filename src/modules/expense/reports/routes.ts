@@ -68,20 +68,49 @@ const iso = (d: Date | null | undefined) => (d ? d.toISOString() : '');
 report(
   '/by-user',
   'Spend by submitter',
-  z.array(z.object({ userId: z.string(), fullName: z.string(), username: z.string(), count: z.number(), total: z.string() })),
+  z.array(
+    z.object({
+      userId: z.string(),
+      fullName: z.string(),
+      username: z.string(),
+      count: z.number(),
+      total: z.string(),
+    }),
+  ),
   r.byUser,
-  (d) => ({ headers: ['Submitter', 'Username', 'Count', 'Total (LKR)'], rows: d.map((x) => [x.fullName, x.username, x.count, x.total]) }),
+  (d) => ({
+    headers: ['Submitter', 'Username', 'Count', 'Total (LKR)'],
+    rows: d.map((x) => [x.fullName, x.username, x.count, x.total]),
+  }),
 );
 
 report(
   '/by-project',
   'Spend by project',
-  z.array(z.object({ projectId: z.string().nullable(), code: z.string(), name: z.string(), client: z.string().nullable(), count: z.number(), total: z.string() })),
+  z.array(
+    z.object({
+      projectId: z.string().nullable(),
+      code: z.string(),
+      name: z.string(),
+      client: z.string().nullable(),
+      count: z.number(),
+      total: z.string(),
+    }),
+  ),
   r.byProject,
-  (d) => ({ headers: ['Project code', 'Project', 'Client', 'Count', 'Total (LKR)'], rows: d.map((x) => [x.code, x.name, x.client, x.count, x.total]) }),
+  (d) => ({
+    headers: ['Project code', 'Project', 'Client', 'Count', 'Total (LKR)'],
+    rows: d.map((x) => [x.code, x.name, x.client, x.count, x.total]),
+  }),
 );
 
-const catLine = z.object({ categoryId: z.string(), code: z.string(), name: z.string(), count: z.number(), total: z.string() });
+const catLine = z.object({
+  categoryId: z.string(),
+  code: z.string(),
+  name: z.string(),
+  count: z.number(),
+  total: z.string(),
+});
 report(
   '/by-category',
   'Spend by category (sub-categories rolled up)',
@@ -89,7 +118,10 @@ report(
   r.byCategory,
   (d) => ({
     headers: ['Category', 'Sub-category', 'Code', 'Count', 'Total (LKR)'],
-    rows: d.flatMap((c) => [[c.name, '', c.code, c.count, c.total], ...c.children.map((ch) => [c.name, ch.name, ch.code, ch.count, ch.total])]),
+    rows: d.flatMap((c) => [
+      [c.name, '', c.code, c.count, c.total],
+      ...c.children.map((ch) => [c.name, ch.name, ch.code, ch.count, ch.total]),
+    ]),
   }),
 );
 
@@ -101,7 +133,12 @@ report(
   (d) => ({ headers: ['Status', 'Count', 'Total (LKR)'], rows: d.map((x) => [x.status, x.count, x.total]) }),
 );
 
-const stat = z.object({ count: z.number(), avgHours: z.number().nullable(), medianHours: z.number().nullable(), p90Hours: z.number().nullable() });
+const stat = z.object({
+  count: z.number(),
+  avgHours: z.number().nullable(),
+  medianHours: z.number().nullable(),
+  p90Hours: z.number().nullable(),
+});
 report(
   '/turnaround',
   'Approval turnaround time (hours)',
@@ -110,7 +147,13 @@ report(
   (d) => ({
     headers: ['Scope', 'Count', 'Average (h)', 'Median (h)', 'P90 (h)'],
     rows: [
-      ['Overall (submit → approved)', d.overall.count, d.overall.avgHours, d.overall.medianHours, d.overall.p90Hours],
+      [
+        'Overall (submit → approved)',
+        d.overall.count,
+        d.overall.avgHours,
+        d.overall.medianHours,
+        d.overall.p90Hours,
+      ],
       ...d.byLevel.map((l) => [`Level ${l.level}`, l.count, l.avgHours, l.medianHours, l.p90Hours]),
     ],
   }),
@@ -133,12 +176,28 @@ report(
       paymentSource: z.string(),
       bankAccount: z.string().nullable(),
       amount: z.string(),
+      currency: z.string(),
+      amountLkr: z.string(),
       version: z.number(),
     }),
   ),
   r.unpaid,
   (d) => ({
-    headers: ['Reference no.', 'Approved at', 'Age (days)', 'Submitted by', 'Payee', 'Project', 'Category', 'Type', 'Paid from', 'Account', 'Amount (LKR)'],
+    headers: [
+      'Reference no.',
+      'Approved at',
+      'Age (days)',
+      'Submitted by',
+      'Payee',
+      'Project',
+      'Category',
+      'Type',
+      'Paid from',
+      'Account',
+      'Currency',
+      'Amount',
+      'Amount (LKR)',
+    ],
     rows: d.map((x) => [
       x.referenceNo,
       iso(x.approvedAt),
@@ -150,7 +209,9 @@ report(
       x.requestType,
       x.paymentSource === 'USER_ACCOUNT' ? 'Office account' : 'Company account',
       x.bankAccount,
+      x.currency,
       x.amount,
+      x.amountLkr,
     ]),
   }),
 );
@@ -168,6 +229,11 @@ report(
       requestType: z.string(),
       slipOrTxnNo: z.string(),
       amount: z.string(),
+      currency: z.string(),
+      amountLkr: z.string(),
+      paidAmount: z.string(),
+      paidCurrency: z.string(),
+      exchangeRate: z.string().nullable(),
       payeeName: z.string(),
       submittedBy: z.string(),
       project: z.string().nullable(),
@@ -176,8 +242,42 @@ report(
   ),
   r.paidRegister,
   (d) => ({
-    headers: ['Reference no.', 'Type', 'Paid at', 'Bank', 'Account', 'Slip / Txn no.', 'Amount (LKR)', 'Payee', 'Submitted by', 'Project', 'Category'],
-    rows: d.map((x) => [x.referenceNo, x.requestType, iso(x.paidAt), x.bankName, x.accountRef, x.slipOrTxnNo, x.amount, x.payeeName, x.submittedBy, x.project, x.category]),
+    headers: [
+      'Reference no.',
+      'Type',
+      'Paid at',
+      'Bank',
+      'Account',
+      'Slip / Txn no.',
+      'Currency',
+      'Amount',
+      'Amount (LKR)',
+      'Debited',
+      'Debited currency',
+      'Rate (LKR per USD)',
+      'Payee',
+      'Submitted by',
+      'Project',
+      'Category',
+    ],
+    rows: d.map((x) => [
+      x.referenceNo,
+      x.requestType,
+      iso(x.paidAt),
+      x.bankName,
+      x.accountRef,
+      x.slipOrTxnNo,
+      x.currency,
+      x.amount,
+      x.amountLkr,
+      x.paidAmount,
+      x.paidCurrency,
+      x.exchangeRate,
+      x.payeeName,
+      x.submittedBy,
+      x.project,
+      x.category,
+    ]),
   }),
 );
 
@@ -198,12 +298,26 @@ report(
         description: z.string(),
         submittedBy: z.string(),
         amount: z.string(),
+        currency: z.string(),
+        amountLkr: z.string(),
       }),
     ),
   }),
   r.adjustments,
   (d) => ({
-    headers: ['Reference no.', 'Statement date', 'Account', 'Account type', 'Direction', 'Category', 'Description', 'Raised by', 'Amount (LKR)'],
+    headers: [
+      'Reference no.',
+      'Statement date',
+      'Account',
+      'Account type',
+      'Direction',
+      'Category',
+      'Description',
+      'Raised by',
+      'Currency',
+      'Amount',
+      'Amount (LKR)',
+    ],
     rows: d.rows.map((x) => [
       x.referenceNo,
       x.statementDate,
@@ -213,7 +327,9 @@ report(
       x.category,
       x.description,
       x.submittedBy,
+      x.currency,
       x.amount,
+      x.amountLkr,
     ]),
   }),
 );
@@ -225,13 +341,29 @@ const KIND_LABEL = {
   CREDIT: 'Interest / credit',
   CHARGE: 'Bank charge',
 } as const;
-const balanceLine = z.object({ opening: z.string(), moneyIn: z.string(), moneyOut: z.string(), closing: z.string() });
+const balanceLine = z.object({
+  opening: z.string(),
+  moneyIn: z.string(),
+  moneyOut: z.string(),
+  closing: z.string(),
+});
 report(
   '/account-balances',
-  'Account balances: balance at the start of the period, money in, money out and closing balance per office and company account, with every movement (paid/posted only)',
+  'Account balances: balance at the start of the period, money in, money out and closing balance per office and company account, with every movement (paid/posted only). Each account is in its own currency.',
   z.object({
-    totals: balanceLine,
-    accounts: z.array(balanceLine.extend({ accountId: z.string(), account: z.string(), accountType: z.enum(['USER', 'COMPANY']), bankName: z.string() })),
+    /** LKR accounts only */
+    totals: balanceLine.extend({ currency: z.string() }),
+    /** One total per currency (LKR and USD are never added together) */
+    totalsByCurrency: z.array(balanceLine.extend({ currency: z.string() })),
+    accounts: z.array(
+      balanceLine.extend({
+        accountId: z.string(),
+        account: z.string(),
+        accountType: z.enum(['USER', 'COMPANY']),
+        currency: z.string(),
+        bankName: z.string(),
+      }),
+    ),
     rows: z.array(
       z.object({
         id: z.string(),
@@ -240,6 +372,7 @@ report(
         accountId: z.string(),
         account: z.string(),
         accountType: z.enum(['USER', 'COMPANY']),
+        currency: z.string(),
         kind: z.enum(['TOP_UP_IN', 'TOP_UP_OUT', 'EXPENSE', 'CREDIT', 'CHARGE']),
         direction: z.enum(['IN', 'OUT']),
         description: z.string(),
@@ -253,15 +386,64 @@ report(
   }),
   r.accountBalances,
   (d) => ({
-    headers: ['Account', 'Account type', 'Bank', 'Opening (LKR)', 'Money in (LKR)', 'Money out (LKR)', 'Closing (LKR)', '', 'Reference no.', 'Date', 'Account', 'Movement', 'Details', 'Category', 'Project', 'Raised by', 'Slip / Txn no.', 'In (LKR)', 'Out (LKR)'],
+    headers: [
+      'Account',
+      'Account type',
+      'Bank',
+      'Currency',
+      'Opening',
+      'Money in',
+      'Money out',
+      'Closing',
+      '',
+      'Reference no.',
+      'Date',
+      'Account',
+      'Currency',
+      'Movement',
+      'Details',
+      'Category',
+      'Project',
+      'Raised by',
+      'Slip / Txn no.',
+      'In',
+      'Out',
+    ],
     rows: [
-      ...d.accounts.map((a) => [a.account, a.accountType === 'USER' ? 'Office' : 'Company', a.bankName, a.opening, a.moneyIn, a.moneyOut, a.closing]),
-      ['Total', '', '', d.totals.opening, d.totals.moneyIn, d.totals.moneyOut, d.totals.closing],
+      ...d.accounts.map((a) => [
+        a.account,
+        a.accountType === 'USER' ? 'Office' : 'Company',
+        a.bankName,
+        a.currency,
+        a.opening,
+        a.moneyIn,
+        a.moneyOut,
+        a.closing,
+      ]),
+      ...d.totalsByCurrency.map((t) => [
+        `Total (${t.currency})`,
+        '',
+        '',
+        t.currency,
+        t.opening,
+        t.moneyIn,
+        t.moneyOut,
+        t.closing,
+      ]),
       ...d.rows.map((x) => [
-        '', '', '', '', '', '', '', '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
+        '',
         x.referenceNo,
         x.date,
         x.account,
+        x.currency,
         KIND_LABEL[x.kind],
         x.description,
         x.category,
@@ -287,10 +469,20 @@ dash.route({
   summary: 'Director dashboard: KPIs, trends and items needing my approval',
   access: { all: ['dashboard.director.view'] },
   response: z.object({
-    kpis: z.object({ pendingMine: sc, pendingAll: sc, approvedThisMonth: sc, paidThisMonth: sc, awaitingPayment: sc }),
+    kpis: z.object({
+      pendingMine: sc,
+      pendingAll: sc,
+      approvedThisMonth: sc,
+      paidThisMonth: sc,
+      awaitingPayment: sc,
+    }),
     monthlyTrend: z.array(z.object({ month: z.string(), approved: z.string(), paid: z.string() })),
-    spendByCategory: z.array(z.object({ categoryId: z.string(), code: z.string(), name: z.string(), total: z.string() })),
-    spendByProject: z.array(z.object({ projectId: z.string().nullable(), code: z.string(), name: z.string(), total: z.string() })),
+    spendByCategory: z.array(
+      z.object({ categoryId: z.string(), code: z.string(), name: z.string(), total: z.string() }),
+    ),
+    spendByProject: z.array(
+      z.object({ projectId: z.string().nullable(), code: z.string(), name: z.string(), total: z.string() }),
+    ),
     needsMyApproval: z.array(expenseSummarySchema),
   }),
   handler: async ({ res, auth }) => ok(res, await r.directorDashboard(auth)),

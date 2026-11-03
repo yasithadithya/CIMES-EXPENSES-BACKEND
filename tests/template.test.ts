@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { renderReference, renderScopeKey, validateTemplate, type TemplateContext } from '../src/modules/expense/references/template';
+import {
+  renderReference,
+  renderScopeKey,
+  validateTemplate,
+  type TemplateContext,
+} from '../src/modules/expense/references/template';
 
 // 31 Dec 2026 20:00 UTC is already 1 Jan 2027 in Asia/Colombo (UTC+05:30)
 const ctx: TemplateContext = {
@@ -16,11 +21,19 @@ describe('reference templates', () => {
   });
 
   it('renders all tokens using the Colombo date', () => {
-    expect(renderReference('{YYYY}-{MM}/{TYPE}/{SCOPE}/{CAT}/{PRJ}/{SEQ:3}', ctx, 7)).toBe('2027-01/TOP/PRJ/PRJ-MAT/MV-CB/007');
+    expect(renderReference('{YYYY}-{MM}/{TYPE}/{SCOPE}/{CAT}/{PRJ}/{SEQ:3}', ctx, 7)).toBe(
+      '2027-01/TOP/PRJ/PRJ-MAT/MV-CB/007',
+    );
   });
 
   it('uses GEN for {PRJ} on general expenses and EXP for expenses', () => {
-    expect(renderReference('{TYPE}/{PRJ}/{SEQ:2}', { ...ctx, scope: 'GENERAL', projectCode: null, requestType: 'EXPENSE' }, 3)).toBe('EXP/GEN/03');
+    expect(
+      renderReference(
+        '{TYPE}/{PRJ}/{SEQ:2}',
+        { ...ctx, scope: 'GENERAL', projectCode: null, requestType: 'EXPENSE' },
+        3,
+      ),
+    ).toBe('EXP/GEN/03');
   });
 
   it('does not truncate sequences longer than the width', () => {
@@ -29,7 +42,9 @@ describe('reference templates', () => {
 
   it('scope key excludes the sequence, so sequences reset per year', () => {
     expect(renderScopeKey('CIMES/{YY}/{SEQ:5}', ctx)).toBe('CIMES/27/{SEQ}');
-    expect(renderScopeKey('CIMES/{YY}/{SEQ:5}', { ...ctx, date: new Date('2026-06-01T00:00:00Z') })).toBe('CIMES/26/{SEQ}');
+    expect(renderScopeKey('CIMES/{YY}/{SEQ:5}', { ...ctx, date: new Date('2026-06-01T00:00:00Z') })).toBe(
+      'CIMES/26/{SEQ}',
+    );
   });
 
   it('validates templates', () => {

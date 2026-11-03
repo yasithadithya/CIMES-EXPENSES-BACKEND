@@ -56,7 +56,8 @@ m.route({
   params: idParams,
   body: formatBody,
   response: formatSchema,
-  handler: async ({ res, params, body, auth }) => ok(res, await refs.update(params.id, body, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await refs.update(params.id, body, actorFrom(auth))),
 });
 
 m.route({

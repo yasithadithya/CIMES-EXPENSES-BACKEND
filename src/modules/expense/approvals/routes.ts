@@ -110,7 +110,8 @@ m.route({
   params: idParams,
   body: ruleBody,
   response: ruleSchema,
-  handler: async ({ res, params, body, auth }) => ok(res, await matrix.update(params.id, body, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await matrix.update(params.id, body, actorFrom(auth))),
 });
 
 m.route({
@@ -122,7 +123,8 @@ m.route({
   body: z.object({ isActive: z.boolean() }),
   response: ruleSchema,
   status: 200,
-  handler: async ({ res, params, body, auth }) => ok(res, await matrix.setActive(params.id, body.isActive, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await matrix.setActive(params.id, body.isActive, actorFrom(auth))),
 });
 
 export const approvalRulesRoutes = m;

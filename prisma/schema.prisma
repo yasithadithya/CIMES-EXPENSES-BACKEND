@@ -337,8 +337,14 @@ model Expense {
   projectId           String?              @db.Uuid
   categoryId          String               @db.Uuid
   expenseDate         DateTime             @db.Date
+  /// In `currency` (the request currency)
   amount              Decimal              @db.Decimal(14, 2)
+  /// LKR | USD
   currency            String               @default("LKR")
+  /// LKR per 1 USD. Required when currency is not LKR; updated to the actual rate when paid.
+  exchangeRate        Decimal?             @db.Decimal(12, 4)
+  /// `amount` in LKR (= amount for LKR). Used for approval bands, reports and LKR account balances.
+  amountLkr           Decimal              @db.Decimal(14, 2)
   description         String
   payeeName           String
   payeeDetails        String?
@@ -452,7 +458,13 @@ model Payment {
   bankName      String
   accountRef    String?
   slipOrTxnNo   String
+  /// What left the account, in the account's currency (`currency`)
   amount        Decimal  @db.Decimal(14, 2)
+  currency      String   @default("LKR")
+  /// LKR per 1 USD used for this payment (null when everything is LKR)
+  exchangeRate  Decimal? @db.Decimal(12, 4)
+  /// The payment in LKR
+  amountLkr     Decimal  @db.Decimal(14, 2)
   slipFileId    String?  @db.Uuid
   /// Account the money left from (office account, or a company account for main-account expenses and top-ups)
   bankAccountId String?  @db.Uuid
@@ -475,7 +487,9 @@ model BankAccount {
   branch         String?
   accountNumber  String          @unique
   accountName    String
-  /// Balance on openingDate (set at go-live). The ledger starts from here.
+  /// LKR | USD. Only company accounts can be USD; fixed once the account is used.
+  currency       String          @default("LKR")
+  /// Balance on openingDate, in the account's currency (set at go-live). The ledger starts from here.
   openingBalance Decimal         @default(0) @db.Decimal(14, 2)
   openingDate    DateTime        @default(now()) @db.Date
   notes          String?

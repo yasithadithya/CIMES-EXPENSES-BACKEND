@@ -1,6 +1,6 @@
 import { prisma } from '../../core/db';
 import { events } from '../../core/events';
-import { formatLkr } from './format';
+import { formatWithLkr } from './format';
 import { notify } from '../notifications';
 import { eligibleApproverIds } from './approvals/engine';
 import { REQUEST_TYPE_LABEL } from './shared';
@@ -26,9 +26,9 @@ type Loaded = NonNullable<Awaited<ReturnType<typeof load>>>;
 function summary(e: Loaded): string {
   if (e.requestType !== 'EXPENSE') {
     const acct = e.bankAccount ? ` · ${e.bankAccount.name}` : '';
-    return `${REQUEST_TYPE_LABEL[e.requestType]} ${formatLkr(e.amount)}${acct}`;
+    return `${REQUEST_TYPE_LABEL[e.requestType]} ${formatWithLkr(e)}${acct}`;
   }
-  return `${formatLkr(e.amount)} · ${e.category.name}${e.project ? ` · ${e.project.code}` : ''} · ${e.payeeName}`;
+  return `${formatWithLkr(e)} · ${e.category.name}${e.project ? ` · ${e.project.code}` : ''} · ${e.payeeName}`;
 }
 
 const label = (e: Loaded) => REQUEST_TYPE_LABEL[e.requestType];
@@ -37,7 +37,12 @@ const label = (e: Loaded) => REQUEST_TYPE_LABEL[e.requestType];
 async function accountHolders(e: Loaded, exclude: string): Promise<string[]> {
   if (!e.bankAccountId) return [];
   const rows = await prisma.bankAccountAssignment.findMany({
-    where: { accountId: e.bankAccountId, unassignedAt: null, userId: { not: exclude }, user: { isActive: true } },
+    where: {
+      accountId: e.bankAccountId,
+      unassignedAt: null,
+      userId: { not: exclude },
+      user: { isActive: true },
+    },
     select: { userId: true },
   });
   return rows.map((r) => r.userId);
@@ -48,7 +53,11 @@ async function paymentRecorders(exclude: string): Promise<string[]> {
     where: {
       isActive: true,
       id: { not: exclude },
-      roles: { some: { role: { isActive: true, permissions: { some: { permissionKey: 'expense.payment.record' } } } } },
+      roles: {
+        some: {
+          role: { isActive: true, permissions: { some: { permissionKey: 'expense.payment.record' } } },
+        },
+      },
     },
     select: { id: true },
   });
@@ -62,7 +71,10 @@ async function notifyCurrentApprovers(expenseId: string): Promise<void> {
     where: { expenseId_cycle_levelNo: { expenseId, cycle: e.currentCycle, levelNo: e.currentLevel } },
   });
   if (!step) return;
-  const submitter = await prisma.user.findUnique({ where: { id: e.submittedById }, select: { fullName: true } });
+  const submitter = await prisma.user.findUnique({
+    where: { id: e.submittedById },
+    select: { fullName: true },
+  });
   const approvers = await eligibleApproverIds(prisma, step, e.submittedById);
   await notify(approvers, {
     type: 'expense.approval_needed',
@@ -146,13 +158,20 @@ export function registerExpenseNotifications(): void {
   events.on('expense.paid', async ({ expenseId, actorId }) => {
     const e = await load(expenseId);
     if (!e) return;
-    const recipients = new Set([e.submittedById, ...(e.requestType === 'TOP_UP' ? await accountHolders(e, '') : [])]);
+    const recipients = new Set([
+      e.submittedById,
+      ...(e.requestType === 'TOP_UP' ? await accountHolders(e, '') : []),
+    ]);
     recipients.delete(actorId);
     if (recipients.size === 0) return;
     await notify([...recipients], {
       type: 'expense.paid',
-      title: e.requestType === 'TOP_UP' ? `Office account topped up · ${e.referenceNo ?? ''}`.trim() : `${label(e)} paid · ${e.referenceNo ?? ''}`.trim(),
-      body: e.requestType === 'TOP_UP' ? `${summary(e)} has been transferred.` : `${summary(e)} has been paid.`,
+      title:
+        e.requestType === 'TOP_UP'
+          ? `Office account topped up · ${e.referenceNo ?? ''}`.trim()
+          : `${label(e)} paid · ${e.referenceNo ?? ''}`.trim(),
+      body:
+        e.requestType === 'TOP_UP' ? `${summary(e)} has been transferred.` : `${summary(e)} has been paid.`,
       link: `/m/expenses/${e.id}`,
     });
   });

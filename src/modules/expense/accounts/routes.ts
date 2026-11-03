@@ -1,6 +1,15 @@
 import { z } from 'zod';
-import { createModuleRouter, created, dateOnly, idParams, moneyInputAllowZero, ok, queryBoolean } from '../../../core/http';
+import {
+  createModuleRouter,
+  created,
+  dateOnly,
+  idParams,
+  moneyInputSigned,
+  ok,
+  queryBoolean,
+} from '../../../core/http';
 import { actorFrom } from '../../audit';
+import { currencySchema } from '../currency';
 import * as accounts from './service';
 
 const m = createModuleRouter('/accounts', 'Bank accounts');
@@ -9,7 +18,12 @@ const accountType = z.enum(['USER', 'COMPANY']);
 const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']);
 const direction = z.enum(['DEBIT', 'CREDIT']);
 
-const holder = z.object({ id: z.string().uuid(), fullName: z.string(), username: z.string(), assignedAt: z.string().datetime() });
+const holder = z.object({
+  id: z.string().uuid(),
+  fullName: z.string(),
+  username: z.string(),
+  assignedAt: z.string().datetime(),
+});
 
 export const accountSchema = z.object({
   id: z.string().uuid(),
@@ -19,10 +33,14 @@ export const accountSchema = z.object({
   branch: z.string().nullable(),
   accountNumber: z.string(),
   accountName: z.string(),
+  /** LKR | USD. Balances and the ledger are in this currency. */
+  currency: z.string(),
   openingBalance: z.string(),
   openingDate: z.string(),
   notes: z.string().nullable(),
   isActive: z.boolean(),
+  /** True once the account has requests or payments (its currency can no longer change). */
+  inUse: z.boolean(),
   holders: z.array(holder),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
@@ -46,7 +64,9 @@ const accountBody = z.object({
   branch: z.string().trim().max(100).nullable().optional(),
   accountNumber: z.string().trim().min(3).max(40),
   accountName: z.string().trim().min(2).max(150),
-  openingBalance: moneyInputAllowZero.default('0'),
+  /** USD is allowed for company accounts only; fixed once the account is used. */
+  currency: currencySchema.default('LKR'),
+  openingBalance: moneyInputSigned.default('0'),
   openingDate: dateOnly,
   notes: z.string().trim().max(500).nullable().optional(),
 });
@@ -70,7 +90,15 @@ m.route({
   access: { any: ['account.manage', 'account.view.all', 'expense.payment.record'] },
   query: z.object({ type: accountType.optional() }),
   response: z.array(
-    z.object({ id: z.string().uuid(), type: accountType, name: z.string(), bankName: z.string(), accountNumber: z.string(), holders: z.array(z.string()) }),
+    z.object({
+      id: z.string().uuid(),
+      type: accountType,
+      name: z.string(),
+      bankName: z.string(),
+      accountNumber: z.string(),
+      currency: z.string(),
+      holders: z.array(z.string()),
+    }),
   ),
   handler: async ({ res, query }) => ok(res, await accounts.options(query.type)),
 });
@@ -104,9 +132,14 @@ m.route({
         description: z.string(),
         payeeName: z.string(),
         submittedBy: z.string(),
+        /** In the account's currency */
         debit: z.string().nullable(),
         credit: z.string().nullable(),
         balance: z.string(),
+        /** Set when the request was in another currency than the account (e.g. an LKR top-up sent from a USD account) */
+        original: z
+          .object({ amount: z.string(), currency: z.string(), exchangeRate: z.string().nullable() })
+          .nullable(),
       }),
     ),
     open: z.array(
@@ -119,6 +152,7 @@ m.route({
         category: z.string(),
         description: z.string(),
         submittedBy: z.string(),
+        /** In the account's currency (the LKR value for a USD expense from an office account) */
         amount: z.string(),
         createdAt: z.string().datetime(),
       }),
@@ -145,7 +179,8 @@ m.route({
   params: idParams,
   body: accountBody,
   response: accountSchema,
-  handler: async ({ res, params, body, auth }) => ok(res, await accounts.update(params.id, body, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await accounts.update(params.id, body, actorFrom(auth))),
 });
 
 m.route({
@@ -157,7 +192,8 @@ m.route({
   body: z.object({ isActive: z.boolean() }),
   response: accountSchema,
   status: 200,
-  handler: async ({ res, params, body, auth }) => ok(res, await accounts.setActive(params.id, body.isActive, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await accounts.setActive(params.id, body.isActive, actorFrom(auth))),
 });
 
 m.route({
@@ -169,7 +205,8 @@ m.route({
   body: z.object({ userId: z.string().uuid() }),
   response: accountSchema,
   status: 200,
-  handler: async ({ res, params, body, auth }) => ok(res, await accounts.assign(params.id, body.userId, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await accounts.assign(params.id, body.userId, actorFrom(auth))),
 });
 
 m.route({
@@ -181,7 +218,8 @@ m.route({
   body: z.object({ userId: z.string().uuid() }),
   response: accountSchema,
   status: 200,
-  handler: async ({ res, params, body, auth }) => ok(res, await accounts.unassign(params.id, body.userId, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await accounts.unassign(params.id, body.userId, actorFrom(auth))),
 });
 
 export const accountsRoutes = m;

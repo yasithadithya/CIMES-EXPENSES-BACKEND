@@ -1,5 +1,13 @@
 import { z } from 'zod';
-import { createModuleRouter, created, idParams, ok, paginated, paginationQuery, queryBoolean } from '../../../core/http';
+import {
+  createModuleRouter,
+  created,
+  idParams,
+  ok,
+  paginated,
+  paginationQuery,
+  queryBoolean,
+} from '../../../core/http';
 import { actorFrom } from '../../audit';
 import { EXPENSE_READ_ACCESS } from '../shared';
 import * as projects from './service';
@@ -48,7 +56,11 @@ m.route({
   path: '/',
   summary: 'Create a project',
   access: { all: ['expense.master.manage'] },
-  body: z.object({ code, name: z.string().trim().min(2).max(150), client: z.string().trim().max(150).optional() }),
+  body: z.object({
+    code,
+    name: z.string().trim().min(2).max(150),
+    client: z.string().trim().max(150).optional(),
+  }),
   response: projectSchema,
   handler: async ({ res, body, auth }) => created(res, await projects.create(body, actorFrom(auth))),
 });
@@ -60,10 +72,15 @@ m.route({
   access: { all: ['expense.master.manage'] },
   params: idParams,
   body: z
-    .object({ code: code.optional(), name: z.string().trim().min(2).max(150).optional(), client: z.string().trim().max(150).nullable().optional() })
+    .object({
+      code: code.optional(),
+      name: z.string().trim().min(2).max(150).optional(),
+      client: z.string().trim().max(150).nullable().optional(),
+    })
     .refine((v) => Object.keys(v).length > 0, 'Nothing to update'),
   response: projectSchema,
-  handler: async ({ res, params, body, auth }) => ok(res, await projects.update(params.id, body, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await projects.update(params.id, body, actorFrom(auth))),
 });
 
 m.route({
@@ -75,7 +92,8 @@ m.route({
   body: z.object({ isActive: z.boolean() }),
   response: projectSchema,
   status: 200,
-  handler: async ({ res, params, body, auth }) => ok(res, await projects.setActive(params.id, body.isActive, actorFrom(auth))),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await projects.setActive(params.id, body.isActive, actorFrom(auth))),
 });
 
 export const projectsRoutes = m;

@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { bandsOverlap, inBand, levelsContiguous, resolveRule, type RuleLike } from '../src/modules/expense/approvals/resolve';
+import {
+  bandsOverlap,
+  inBand,
+  levelsContiguous,
+  resolveRule,
+  type RuleLike,
+} from '../src/modules/expense/approvals/resolve';
 
 const base: Omit<RuleLike, 'id'> = {
   requestType: 'ANY',
@@ -11,7 +17,13 @@ const base: Omit<RuleLike, 'id'> = {
   isActive: true,
 };
 const rule = (id: string, over: Partial<RuleLike> = {}): RuleLike => ({ ...base, id, ...over });
-const facts = { requestType: 'EXPENSE' as const, scope: 'PROJECT' as const, categoryId: 'child', categoryParentId: 'parent', amount: '20000' };
+const facts = {
+  requestType: 'EXPENSE' as const,
+  scope: 'PROJECT' as const,
+  categoryId: 'child',
+  categoryParentId: 'parent',
+  amount: '20000',
+};
 
 describe('approval rule resolution', () => {
   it('returns null when nothing matches', () => {

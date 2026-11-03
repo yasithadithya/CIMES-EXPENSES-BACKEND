@@ -31,12 +31,16 @@ const TABLES = [
 ];
 
 export async function resetDb(): Promise<void> {
-  await prisma.$executeRawUnsafe(`TRUNCATE ${TABLES.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY CASCADE`);
+  await prisma.$executeRawUnsafe(
+    `TRUNCATE ${TABLES.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY CASCADE`,
+  );
   await syncPermissions(prisma);
 }
 
 export async function makeRole(name: string, permissions: PermissionKey[]) {
-  return prisma.role.create({ data: { name, permissions: { create: permissions.map((permissionKey) => ({ permissionKey })) } } });
+  return prisma.role.create({
+    data: { name, permissions: { create: permissions.map((permissionKey) => ({ permissionKey })) } },
+  });
 }
 
 let n = 0;
@@ -70,12 +74,18 @@ export async function standardFixture() {
   await resetDb();
   const staffRole = await makeRole('Staff', ['expense.create', 'expense.view.own']);
   const directorRole = await makeRole('Director', ['expense.approve', 'expense.view.all']);
-  const financeRole = await makeRole('Finance', ['expense.approve', 'expense.view.all', 'expense.payment.record']);
+  const financeRole = await makeRole('Finance', [
+    'expense.approve',
+    'expense.view.all',
+    'expense.payment.record',
+  ]);
   const staff = await makeUser([staffRole.id], 'staff');
   const d1 = await makeUser([directorRole.id], 'dir1');
   const d2 = await makeUser([directorRole.id], 'dir2');
   const fin = await makeUser([financeRole.id], 'fin');
-  const category = await prisma.expenseCategory.create({ data: { code: 'OFC', name: 'Office', appliesTo: 'GENERAL' } });
+  const category = await prisma.expenseCategory.create({
+    data: { code: 'OFC', name: 'Office', appliesTo: 'GENERAL' },
+  });
   await prisma.referenceFormat.create({ data: { name: 'Default', template: 'CIMES/{YY}/{SEQ:5}' } });
   await prisma.approvalRule.create({
     data: {
@@ -110,6 +120,8 @@ export function expenseInput(categoryId: string, amount: string) {
     categoryId,
     expenseDate: '2026-10-15',
     amount,
+    currency: 'LKR' as 'LKR' | 'USD',
+    exchangeRate: null as string | null,
     description: 'Test expense',
     payeeName: 'Payee',
     payeeDetails: null,

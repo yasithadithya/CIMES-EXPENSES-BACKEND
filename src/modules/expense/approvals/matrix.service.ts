@@ -36,8 +36,14 @@ async function decorate(rows: RuleRow[]) {
   const roleIds = rows.flatMap((r) => r.levels.map((l) => l.roleId)).filter((x): x is string => !!x);
   const userIds = rows.flatMap((r) => r.levels.map((l) => l.userId)).filter((x): x is string => !!x);
   const [roles, users] = await Promise.all([
-    prisma.role.findMany({ where: { id: { in: roleIds } }, select: { id: true, name: true, isActive: true } }),
-    prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, fullName: true, isActive: true } }),
+    prisma.role.findMany({
+      where: { id: { in: roleIds } },
+      select: { id: true, name: true, isActive: true },
+    }),
+    prisma.user.findMany({
+      where: { id: { in: userIds } },
+      select: { id: true, fullName: true, isActive: true },
+    }),
   ]);
   const roleMap = new Map(roles.map((r) => [r.id, r]));
   const userMap = new Map(users.map((u) => [u.id, u]));
@@ -75,7 +81,8 @@ async function validateRule(tx: Tx, input: RuleInput, selfId?: string): Promise<
       body: { formErrors: [], fieldErrors: { maxAmount: ['Maximum must be greater than minimum'] } },
     });
   }
-  if (!levelsContiguous(input.levels.map((l) => l.levelNo))) throw levelError('Levels must be numbered 1, 2, 3… with no gaps');
+  if (!levelsContiguous(input.levels.map((l) => l.levelNo)))
+    throw levelError('Levels must be numbered 1, 2, 3… with no gaps');
   for (const l of input.levels) {
     if (l.approverType === 'ROLE') {
       if (!l.roleId) throw levelError(`Level ${l.levelNo}: choose a role`);
@@ -92,7 +99,9 @@ async function validateRule(tx: Tx, input: RuleInput, selfId?: string): Promise<
     if (!cat) throw new ValidationError('Category not found');
   }
   if (!input.isActive) return;
-  const others = await tx.approvalRule.findMany({ where: { isActive: true, ...(selfId ? { id: { not: selfId } } : {}) } });
+  const others = await tx.approvalRule.findMany({
+    where: { isActive: true, ...(selfId ? { id: { not: selfId } } : {}) },
+  });
   const clash = others.find((o) => sameMatchKey(o, input) && bandsOverlap(o, input));
   if (clash) {
     throw new BusinessRuleError(
@@ -132,7 +141,13 @@ export async function create(input: RuleInput, actor: AuditActor) {
       data: { ...ruleData(input), levels: { create: levelData(input.levels) } },
       include: ruleInclude,
     });
-    await recordAudit(tx, { ...actor, action: 'approvalRule.created', entityType: 'ApprovalRule', entityId: r.id, after: r });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'approvalRule.created',
+      entityType: 'ApprovalRule',
+      entityId: r.id,
+      after: r,
+    });
     return r;
   });
   return (await decorate([row]))[0]!;
@@ -150,7 +165,14 @@ export async function update(id: string, input: RuleInput, actor: AuditActor) {
       data: { ...ruleData(input), levels: { create: levelData(input.levels) } },
       include: ruleInclude,
     });
-    await recordAudit(tx, { ...actor, action: 'approvalRule.updated', entityType: 'ApprovalRule', entityId: id, before, after: r });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'approvalRule.updated',
+      entityType: 'ApprovalRule',
+      entityId: id,
+      before,
+      after: r,
+    });
     return r;
   });
   return (await decorate([row]))[0]!;
