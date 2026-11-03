@@ -3,6 +3,7 @@ import type { AuthContext } from '../../../core/auth';
 import { prisma, type Db } from '../../../core/db';
 import { BusinessRuleError, NotFoundError, ValidationError, fieldError } from '../../../core/http';
 import { recordAudit, type AuditActor } from '../../audit';
+import { BASE_CURRENCY, type Currency } from '../currency';
 
 /**
  * Office (USER) and company (COMPANY) bank accounts.
@@ -12,6 +13,10 @@ import { recordAudit, type AuditActor } from '../../audit';
  *   − payments made from it (company accounts: company-account expenses and top-ups sent to office accounts).
  * "Committed" = expenses and debit adjustments still pending approval or approved but not yet paid.
  * Available = balance − committed (what a new expense is checked against).
+ *
+ * All figures are in the account's own currency. Office accounts are LKR, so their entries count at
+ * Expense.amountLkr (a USD expense uses its rate). Entries posted directly to a USD company account are
+ * adjustments, which are always in the account's currency. Payments are stored in the paying account's currency.
  */
 
 const ZERO = new Prisma.Decimal(0);
@@ -39,7 +44,18 @@ const holderInclude = {
     orderBy: { assignedAt: 'asc' },
     include: { user: { select: { id: true, fullName: true, username: true } } },
   },
+  _count: { select: { expenses: true, payments: true } },
 } as const satisfies Prisma.BankAccountInclude;
+
+type AccountRef = Pick<BankAccount, 'id' | 'openingBalance' | 'currency'>;
+
+/** An entry's amount in the currency of the account it is posted to. */
+function inAccountCurrency(
+  account: Pick<BankAccount, 'currency'>,
+  e: { amount: Prisma.Decimal; amountLkr: Prisma.Decimal },
+) {
+  return account.currency === BASE_CURRENCY ? e.amountLkr : e.amount;
+}
 
 type AccountRow = Prisma.BankAccountGetPayload<{ include: typeof holderInclude }>;
 
@@ -52,11 +68,18 @@ function toDto(a: AccountRow) {
     branch: a.branch,
     accountNumber: a.accountNumber,
     accountName: a.accountName,
+    currency: a.currency,
     openingBalance: a.openingBalance.toFixed(2),
     openingDate: a.openingDate.toISOString().slice(0, 10),
     notes: a.notes,
     isActive: a.isActive,
-    holders: a.assignments.map((x) => ({ id: x.user.id, fullName: x.user.fullName, username: x.user.username, assignedAt: x.assignedAt })),
+    inUse: a._count.expenses + a._count.payments > 0,
+    holders: a.assignments.map((x) => ({
+      id: x.user.id,
+      fullName: x.user.fullName,
+      username: x.user.username,
+      assignedAt: x.assignedAt,
+    })),
     createdAt: a.createdAt,
     updatedAt: a.updatedAt,
   };
@@ -75,8 +98,9 @@ function totalsDto(a: Pick<BankAccount, 'openingBalance'>, t: AccountTotals | un
 }
 
 /** Balances for several accounts in one query. `excludeExpenseId` leaves one entry out (the one being edited). */
-export async function computeTotals(db: Db, accounts: Pick<BankAccount, 'id' | 'openingBalance'>[], excludeExpenseId?: string) {
+export async function computeTotals(db: Db, accounts: AccountRef[], excludeExpenseId?: string) {
   const result = new Map<string, AccountTotals>();
+  const byId = new Map(accounts.map((a) => [a.id, a]));
   for (const a of accounts) result.set(a.id, { balance: a.openingBalance, committed: ZERO, incoming: ZERO });
   if (accounts.length === 0) return result;
   const groups = await db.expense.groupBy({
@@ -86,13 +110,18 @@ export async function computeTotals(db: Db, accounts: Pick<BankAccount, 'id' | '
       status: { in: ['PAID', ...OPEN] },
       ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}),
     },
-    _sum: { amount: true },
+    _sum: { amount: true, amountLkr: true },
   });
   for (const g of groups) {
     const t = g.bankAccountId ? result.get(g.bankAccountId) : undefined;
-    if (!t) continue;
-    const sum = g._sum.amount ?? ZERO;
-    const isCredit = g.requestType === 'TOP_UP' || (g.requestType === 'ADJUSTMENT' && g.adjustmentDirection === 'CREDIT');
+    const account = g.bankAccountId ? byId.get(g.bankAccountId) : undefined;
+    if (!t || !account) continue;
+    const sum = inAccountCurrency(account, {
+      amount: g._sum.amount ?? ZERO,
+      amountLkr: g._sum.amountLkr ?? ZERO,
+    });
+    const isCredit =
+      g.requestType === 'TOP_UP' || (g.requestType === 'ADJUSTMENT' && g.adjustmentDirection === 'CREDIT');
     if (g.status === 'PAID') {
       t.balance = isCredit ? t.balance.plus(sum) : t.balance.minus(sum);
     } else if (isCredit) {
@@ -105,7 +134,9 @@ export async function computeTotals(db: Db, accounts: Pick<BankAccount, 'id' | '
     by: ['bankAccountId'],
     where: {
       bankAccountId: { in: accounts.map((a) => a.id) },
-      expense: { is: { ...PAID_FROM_PAYMENT_ACCOUNT, ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}) } },
+      expense: {
+        is: { ...PAID_FROM_PAYMENT_ACCOUNT, ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}) },
+      },
     },
     _sum: { amount: true },
   });
@@ -126,7 +157,11 @@ export async function currentAccountOf(db: Db, userId: string) {
 }
 
 /** Available balance of an account, optionally ignoring one entry. */
-export async function availableBalance(db: Db, account: Pick<BankAccount, 'id' | 'openingBalance'>, excludeExpenseId?: string): Promise<Prisma.Decimal> {
+export async function availableBalance(
+  db: Db,
+  account: AccountRef,
+  excludeExpenseId?: string,
+): Promise<Prisma.Decimal> {
   const t = (await computeTotals(db, [account], excludeExpenseId)).get(account.id)!;
   return t.balance.minus(t.committed);
 }
@@ -143,7 +178,10 @@ function canSeeAll(auth: AuthContext): boolean {
 
 export async function list(filter: { type?: BankAccountType; isActive?: boolean }) {
   const rows = await prisma.bankAccount.findMany({
-    where: { ...(filter.type ? { type: filter.type } : {}), ...(filter.isActive === undefined ? {} : { isActive: filter.isActive }) },
+    where: {
+      ...(filter.type ? { type: filter.type } : {}),
+      ...(filter.isActive === undefined ? {} : { isActive: filter.isActive }),
+    },
     include: holderInclude,
     orderBy: [{ type: 'asc' }, { isActive: 'desc' }, { name: 'asc' }],
   });
@@ -164,6 +202,7 @@ export async function options(type?: BankAccountType) {
     name: r.name,
     bankName: r.bankName,
     accountNumber: r.accountNumber,
+    currency: r.currency,
     holders: r.assignments.map((x) => x.user.fullName),
   }));
 }
@@ -186,16 +225,24 @@ export async function mine(userId: string) {
  */
 export async function detail(auth: AuthContext, id: string) {
   const a = await prisma.bankAccount.findUnique({ where: { id }, include: holderInclude });
-  if (!a || (!canSeeAll(auth) && !(await isHolder(prisma, id, auth.user.id)))) throw new NotFoundError('Account not found');
+  if (!a || (!canSeeAll(auth) && !(await isHolder(prisma, id, auth.user.id))))
+    throw new NotFoundError('Account not found');
   const totals = await computeTotals(prisma, [a]);
 
   const [posted, open] = await Promise.all([
     prisma.expense.findMany({
       where: {
         status: 'PAID',
-        OR: [{ bankAccountId: id }, { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: id } } }] }],
+        OR: [
+          { bankAccountId: id },
+          { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: id } } }] },
+        ],
       },
-      include: { category: { select: { name: true } }, bankAccount: { select: { name: true, accountNumber: true } } },
+      include: {
+        category: { select: { name: true } },
+        bankAccount: { select: { name: true, accountNumber: true } },
+        payment: { select: { amount: true, currency: true, exchangeRate: true } },
+      },
       orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }],
     }),
     prisma.expense.findMany({
@@ -214,8 +261,12 @@ export async function detail(auth: AuthContext, id: string) {
   const entries = posted.map((e) => {
     // A top-up is money in for the office account it went to, money out for the company account it was paid from.
     const own = e.bankAccountId === id;
-    const credit = own && (e.requestType === 'TOP_UP' || (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT'));
-    running = credit ? running.plus(e.amount) : running.minus(e.amount);
+    const credit =
+      own &&
+      (e.requestType === 'TOP_UP' || (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT'));
+    // Entries posted to this account use its currency; payments made from it use the payment amount (already in its currency).
+    const amount = own ? inAccountCurrency(a, e) : (e.payment?.amount ?? e.amount);
+    running = credit ? running.plus(amount) : running.minus(amount);
     return {
       id: e.id,
       date: e.paidAt,
@@ -223,12 +274,23 @@ export async function detail(auth: AuthContext, id: string) {
       requestType: e.requestType,
       adjustmentDirection: e.adjustmentDirection,
       category: e.category.name,
-      description: !own && e.requestType === 'TOP_UP' && e.bankAccount ? `Top-up to ${e.bankAccount.name} (${e.bankAccount.accountNumber})` : e.description,
+      description:
+        !own && e.requestType === 'TOP_UP' && e.bankAccount
+          ? `Top-up to ${e.bankAccount.name} (${e.bankAccount.accountNumber})`
+          : e.description,
       payeeName: e.payeeName,
       submittedBy: names.get(e.submittedById) ?? 'Unknown',
-      debit: credit ? null : e.amount.toFixed(2),
-      credit: credit ? e.amount.toFixed(2) : null,
+      debit: credit ? null : amount.toFixed(2),
+      credit: credit ? amount.toFixed(2) : null,
       balance: running.toFixed(2),
+      original:
+        e.currency !== a.currency
+          ? {
+              amount: e.amount.toFixed(2),
+              currency: e.currency,
+              exchangeRate: (e.payment?.exchangeRate ?? e.exchangeRate)?.toFixed(4) ?? null,
+            }
+          : null,
     };
   });
 
@@ -245,7 +307,7 @@ export async function detail(auth: AuthContext, id: string) {
       category: e.category.name,
       description: e.description,
       submittedBy: names.get(e.submittedById) ?? 'Unknown',
-      amount: e.amount.toFixed(2),
+      amount: inAccountCurrency(a, e).toFixed(2),
       createdAt: e.createdAt,
     })),
   };
@@ -260,9 +322,16 @@ export interface AccountInput {
   branch?: string | null;
   accountNumber: string;
   accountName: string;
+  currency: Currency;
   openingBalance: string;
   openingDate: string;
   notes?: string | null;
+}
+
+/** USD (or any non-LKR) accounts are company accounts only; office accounts are always LKR. */
+function assertCurrencyAllowed(type: BankAccountType, currency: string) {
+  if (currency !== BASE_CURRENCY && type !== 'COMPANY')
+    throw fieldError('currency', 'Only company accounts can be in USD');
 }
 
 function data(input: Omit<AccountInput, 'type'>) {
@@ -272,6 +341,7 @@ function data(input: Omit<AccountInput, 'type'>) {
     branch: input.branch || null,
     accountNumber: input.accountNumber,
     accountName: input.accountName,
+    currency: input.currency,
     openingBalance: new Prisma.Decimal(input.openingBalance),
     openingDate: new Date(`${input.openingDate}T00:00:00Z`),
     notes: input.notes || null,
@@ -289,8 +359,18 @@ export async function create(input: AccountInput, actor: AuditActor) {
     if (await tx.bankAccount.findUnique({ where: { accountNumber: input.accountNumber } })) {
       throw fieldError('accountNumber', 'This account number already exists');
     }
-    const r = await tx.bankAccount.create({ data: { type: input.type, ...data(input) }, include: holderInclude });
-    await recordAudit(tx, { ...actor, action: 'bankAccount.created', entityType: 'BankAccount', entityId: r.id, after: toDto(r) });
+    assertCurrencyAllowed(input.type, input.currency);
+    const r = await tx.bankAccount.create({
+      data: { type: input.type, ...data(input) },
+      include: holderInclude,
+    });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'bankAccount.created',
+      entityType: 'BankAccount',
+      entityId: r.id,
+      after: toDto(r),
+    });
     return r;
   });
   return toDto(row);
@@ -299,10 +379,25 @@ export async function create(input: AccountInput, actor: AuditActor) {
 export async function update(id: string, input: Omit<AccountInput, 'type'>, actor: AuditActor) {
   const row = await prisma.$transaction(async (tx) => {
     const before = await load(tx, id);
-    const clash = await tx.bankAccount.findFirst({ where: { accountNumber: input.accountNumber, id: { not: id } } });
+    const clash = await tx.bankAccount.findFirst({
+      where: { accountNumber: input.accountNumber, id: { not: id } },
+    });
     if (clash) throw fieldError('accountNumber', 'This account number already exists');
+    if (input.currency !== before.currency) {
+      assertCurrencyAllowed(before.type, input.currency);
+      if (before._count.expenses + before._count.payments > 0) {
+        throw fieldError('currency', 'The currency cannot change once the account has transactions');
+      }
+    }
     const r = await tx.bankAccount.update({ where: { id }, data: data(input), include: holderInclude });
-    await recordAudit(tx, { ...actor, action: 'bankAccount.updated', entityType: 'BankAccount', entityId: id, before: toDto(before), after: toDto(r) });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'bankAccount.updated',
+      entityType: 'BankAccount',
+      entityId: id,
+      before: toDto(before),
+      after: toDto(r),
+    });
     return r;
   });
   return toDto(row);
@@ -332,15 +427,19 @@ export async function setActive(id: string, isActive: boolean, actor: AuditActor
 export async function assign(id: string, userId: string, actor: AuditActor) {
   const row = await prisma.$transaction(async (tx) => {
     const account = await load(tx, id);
-    if (account.type !== 'USER') throw new BusinessRuleError('Only office (user) accounts can be assigned to users');
+    if (account.type !== 'USER')
+      throw new BusinessRuleError('Only office (user) accounts can be assigned to users');
     if (!account.isActive) throw new BusinessRuleError('This account is inactive');
     const user = await tx.user.findUnique({ where: { id: userId } });
     if (!user || !user.isActive) throw new ValidationError('User not found or inactive');
     const current = await tx.bankAccountAssignment.findFirst({ where: { userId, unassignedAt: null } });
     if (current?.accountId === id) throw new BusinessRuleError(`${user.fullName} already uses this account`);
     const now = new Date();
-    if (current) await tx.bankAccountAssignment.update({ where: { id: current.id }, data: { unassignedAt: now } });
-    await tx.bankAccountAssignment.create({ data: { accountId: id, userId, assignedAt: now, assignedById: actor.actorId ?? null } });
+    if (current)
+      await tx.bankAccountAssignment.update({ where: { id: current.id }, data: { unassignedAt: now } });
+    await tx.bankAccountAssignment.create({
+      data: { accountId: id, userId, assignedAt: now, assignedById: actor.actorId ?? null },
+    });
     await recordAudit(tx, {
       ...actor,
       action: 'bankAccount.assigned',
@@ -357,10 +456,19 @@ export async function assign(id: string, userId: string, actor: AuditActor) {
 export async function unassign(id: string, userId: string, actor: AuditActor) {
   const row = await prisma.$transaction(async (tx) => {
     await load(tx, id);
-    const current = await tx.bankAccountAssignment.findFirst({ where: { accountId: id, userId, unassignedAt: null } });
+    const current = await tx.bankAccountAssignment.findFirst({
+      where: { accountId: id, userId, unassignedAt: null },
+    });
     if (!current) throw new BusinessRuleError('This user does not use this account');
     await tx.bankAccountAssignment.update({ where: { id: current.id }, data: { unassignedAt: new Date() } });
-    await recordAudit(tx, { ...actor, action: 'bankAccount.unassigned', entityType: 'BankAccount', entityId: id, before: { userId }, after: null });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'bankAccount.unassigned',
+      entityType: 'BankAccount',
+      entityId: id,
+      before: { userId },
+      after: null,
+    });
     return load(tx, id);
   });
   return toDto(row);

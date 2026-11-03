@@ -17,7 +17,11 @@ export async function list(q: { page: number; pageSize: number; search?: string;
     ...(q.isActive === undefined ? {} : { isActive: q.isActive }),
   };
   const [rows, total] = await Promise.all([
-    prisma.project.findMany({ where, orderBy: [{ isActive: 'desc' }, { code: 'asc' }], ...skipTake(q.page, q.pageSize) }),
+    prisma.project.findMany({
+      where,
+      orderBy: [{ isActive: 'desc' }, { code: 'asc' }],
+      ...skipTake(q.page, q.pageSize),
+    }),
     prisma.project.count({ where }),
   ]);
   return { rows, total };
@@ -25,13 +29,25 @@ export async function list(q: { page: number; pageSize: number; search?: string;
 
 export function create(input: { code: string; name: string; client?: string }, actor: AuditActor) {
   return prisma.$transaction(async (tx) => {
-    const row = await tx.project.create({ data: { code: input.code, name: input.name, client: input.client || null } });
-    await recordAudit(tx, { ...actor, action: 'project.created', entityType: 'Project', entityId: row.id, after: row });
+    const row = await tx.project.create({
+      data: { code: input.code, name: input.name, client: input.client || null },
+    });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'project.created',
+      entityType: 'Project',
+      entityId: row.id,
+      after: row,
+    });
     return row;
   });
 }
 
-export function update(id: string, input: { code?: string; name?: string; client?: string | null }, actor: AuditActor) {
+export function update(
+  id: string,
+  input: { code?: string; name?: string; client?: string | null },
+  actor: AuditActor,
+) {
   return prisma.$transaction(async (tx) => {
     const before = await tx.project.findUnique({ where: { id } });
     if (!before) throw new NotFoundError('Project not found');
@@ -39,7 +55,14 @@ export function update(id: string, input: { code?: string; name?: string; client
       where: { id },
       data: { ...input, ...(input.client !== undefined ? { client: input.client || null } : {}) },
     });
-    await recordAudit(tx, { ...actor, action: 'project.updated', entityType: 'Project', entityId: id, before, after: row });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'project.updated',
+      entityType: 'Project',
+      entityId: id,
+      before,
+      after: row,
+    });
     return row;
   });
 }

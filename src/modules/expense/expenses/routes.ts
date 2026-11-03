@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { createModuleRouter, created, idParams, ok, paginated } from '../../../core/http';
+import { createModuleRouter, created, idParams, moneyInput, ok, paginated } from '../../../core/http';
+import { rateInput } from '../currency';
 import { recordPayment } from '../payments/service';
 import { unpaid } from '../reports/service';
 import {
@@ -45,7 +46,8 @@ m.route({
 m.route({
   method: 'get',
   path: '/',
-  summary: 'List all expenses (filters: status, type, scope, project, category, submitter, dates, amounts, q)',
+  summary:
+    'List all expenses (filters: status, type, scope, project, category, submitter, dates, amounts, q)',
   access: { all: ['expense.view.all'] },
   query: listAllQuery,
   response: expenseSummarySchema,
@@ -76,13 +78,22 @@ m.route({
       paymentSource: z.string(),
       bankAccount: z.string().nullable(),
       amount: z.string(),
+      currency: z.string(),
+      amountLkr: z.string(),
       version: z.number(),
     }),
   ),
   handler: async ({ res, query }) => {
     const rows = await unpaid({ dateBasis: 'approvedAt' }, { financeQueue: true });
     const term = query.q?.toLowerCase();
-    ok(res, term ? rows.filter((r) => `${r.referenceNo ?? ''} ${r.payeeName} ${r.submittedBy}`.toLowerCase().includes(term)) : rows);
+    ok(
+      res,
+      term
+        ? rows.filter((r) =>
+            `${r.referenceNo ?? ''} ${r.payeeName} ${r.submittedBy}`.toLowerCase().includes(term),
+          )
+        : rows,
+    );
   },
 });
 
@@ -90,7 +101,17 @@ m.route({
   method: 'get',
   path: '/:id',
   summary: 'Get an expense with attachments, approval steps, payment and timeline',
-  access: { any: ['expense.view.own', 'expense.view.all', 'expense.create', 'expense.approve', 'expense.payment.record', 'account.manage', 'account.view.all'] },
+  access: {
+    any: [
+      'expense.view.own',
+      'expense.view.all',
+      'expense.create',
+      'expense.approve',
+      'expense.payment.record',
+      'account.manage',
+      'account.view.all',
+    ],
+  },
   params: idParams,
   response: expenseDetailSchema,
   handler: async ({ res, params, auth }) => ok(res, await expenses.getDetail(auth, params.id)),
@@ -126,7 +147,8 @@ m.route({
   body: versionBody,
   response: expenseDetailSchema,
   status: 200,
-  handler: async ({ res, params, body, auth }) => ok(res, await expenses.submit(auth, params.id, body.version)),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await expenses.submit(auth, params.id, body.version)),
 });
 
 m.route({
@@ -138,7 +160,8 @@ m.route({
   body: versionBody,
   response: expenseDetailSchema,
   status: 200,
-  handler: async ({ res, params, body, auth }) => ok(res, await expenses.discard(auth, params.id, body.version)),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await expenses.discard(auth, params.id, body.version)),
 });
 
 m.route({
@@ -189,13 +212,15 @@ m.route({
   body: cancelBody,
   response: expenseDetailSchema,
   status: 200,
-  handler: async ({ res, params, body, auth }) => ok(res, await expenses.cancelApproved(auth, params.id, body.version, body.reason)),
+  handler: async ({ res, params, body, auth }) =>
+    ok(res, await expenses.cancelApproved(auth, params.id, body.version, body.reason)),
 });
 
 m.route({
   method: 'post',
   path: '/:id/payment',
-  summary: 'Record the payment of an APPROVED expense or top-up (→ PAID). Office-account expenses: the submitter.',
+  summary:
+    'Record the payment of an APPROVED expense or top-up (→ PAID). Office-account expenses: the submitter.',
   access: { any: ['expense.payment.record', 'expense.create'] },
   params: idParams,
   body: z.object({
@@ -208,6 +233,13 @@ m.route({
       .union([z.number(), z.string()])
       .transform((v) => (typeof v === 'number' ? v.toString() : v.trim()))
       .refine((s) => /^\d{1,12}(\.\d{1,2})?$/.test(s), 'Invalid amount'),
+    /**
+     * LKR per 1 USD. Required when the request currency differs from the paying account's currency,
+     * and for every USD request (it fixes the LKR value at the actual rate).
+     */
+    exchangeRate: rateInput.nullable().optional(),
+    /** What left the account, in its currency, when it differs from the request currency (defaults to amount ÷/× rate). */
+    accountAmount: moneyInput.nullable().optional(),
     slipFileId: z.string().uuid().nullable().optional(),
   }),
   response: expenseDetailSchema,

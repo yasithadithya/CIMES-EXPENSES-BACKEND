@@ -36,7 +36,8 @@ export function validateTemplate(template: string): TemplateValidation {
     if (name === 'SEQ') {
       seqCount++;
       const width = Number(n);
-      if (!n || !Number.isInteger(width) || width < 1 || width > 10) errors.push('{SEQ:n} needs a width n between 1 and 10');
+      if (!n || !Number.isInteger(width) || width < 1 || width > 10)
+        errors.push('{SEQ:n} needs a width n between 1 and 10');
     } else if (!name || !SIMPLE_TOKENS.has(name) || n !== undefined) {
       errors.push(`Unknown token {${name ?? ''}${n ? `:${n}` : ''}}`);
     }
@@ -45,12 +46,17 @@ export function validateTemplate(template: string): TemplateValidation {
   const stripped = template.replace(TOKEN_RE, '');
   if (/[{}]/.test(stripped)) errors.push('Template has unmatched or invalid braces');
   if (seqCount !== 1) errors.push('Template must contain {SEQ:n} exactly once');
-  if (/[^A-Za-z0-9{}:/\-_.]/.test(template)) errors.push('Only letters, numbers and / - _ . are allowed outside tokens');
+  if (/[^A-Za-z0-9{}:/\-_.]/.test(template))
+    errors.push('Only letters, numbers and / - _ . are allowed outside tokens');
   return { ok: errors.length === 0, errors };
 }
 
 function colomboParts(date: Date): { yyyy: string; mm: string } {
-  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo', year: 'numeric', month: '2-digit' }).formatToParts(date);
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Colombo',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(date);
   const yyyy = parts.find((p) => p.type === 'year')?.value ?? String(date.getUTCFullYear());
   const mm = parts.find((p) => p.type === 'month')?.value ?? String(date.getUTCMonth() + 1).padStart(2, '0');
   return { yyyy, mm };
@@ -80,7 +86,9 @@ function tokenValue(name: string, ctx: TemplateContext): string {
 
 /** Renders everything except the sequence, which becomes `{SEQ}`. This is the sequence scope key. */
 export function renderScopeKey(template: string, ctx: TemplateContext): string {
-  return template.replace(TOKEN_RE, (_m, name: string) => (name === 'SEQ' ? SEQ_PLACEHOLDER : tokenValue(name, ctx)));
+  return template.replace(TOKEN_RE, (_m, name: string) =>
+    name === 'SEQ' ? SEQ_PLACEHOLDER : tokenValue(name, ctx),
+  );
 }
 
 export function seqWidth(template: string): number {

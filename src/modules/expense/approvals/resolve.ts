@@ -28,7 +28,10 @@ export interface ExpenseFacts {
 
 const D = (v: Prisma.Decimal | string | number) => new Prisma.Decimal(v);
 
-export function inBand(rule: Pick<RuleLike, 'minAmount' | 'maxAmount'>, amount: Prisma.Decimal | string | number): boolean {
+export function inBand(
+  rule: Pick<RuleLike, 'minAmount' | 'maxAmount'>,
+  amount: Prisma.Decimal | string | number,
+): boolean {
   const a = D(amount);
   if (!a.greaterThan(D(rule.minAmount))) return false;
   return rule.maxAmount === null || a.lessThanOrEqualTo(D(rule.maxAmount));
@@ -55,7 +58,11 @@ export function resolveRule<R extends RuleLike>(rules: R[], e: ExpenseFacts): R 
     const spec = specificity(rule, e);
     if (!spec) continue;
     const key = [...spec, rule.priority];
-    if (!best || compareKeys(key, best.key) > 0 || (compareKeys(key, best.key) === 0 && rule.id < best.rule.id)) {
+    if (
+      !best ||
+      compareKeys(key, best.key) > 0 ||
+      (compareKeys(key, best.key) === 0 && rule.id < best.rule.id)
+    ) {
       best = { rule, key };
     }
   }
@@ -83,8 +90,15 @@ export function bandsOverlap(
   return aBelowBMax && bBelowAMax;
 }
 
-export function sameMatchKey(a: Pick<RuleLike, 'requestType' | 'scope' | 'categoryId'>, b: Pick<RuleLike, 'requestType' | 'scope' | 'categoryId'>): boolean {
-  return a.requestType === b.requestType && a.scope === b.scope && (a.categoryId ?? null) === (b.categoryId ?? null);
+export function sameMatchKey(
+  a: Pick<RuleLike, 'requestType' | 'scope' | 'categoryId'>,
+  b: Pick<RuleLike, 'requestType' | 'scope' | 'categoryId'>,
+): boolean {
+  return (
+    a.requestType === b.requestType &&
+    a.scope === b.scope &&
+    (a.categoryId ?? null) === (b.categoryId ?? null)
+  );
 }
 
 /** Levels must be 1..n with no gaps or duplicates. */

@@ -3,11 +3,20 @@ import type { z } from 'zod';
 import type { AuthContext } from '../../../core/auth';
 import { prisma, type Tx } from '../../../core/db';
 import { events } from '../../../core/events';
-import { BusinessRuleError, ConflictError, ForbiddenError, NotFoundError, ValidationError, fieldError, skipTake } from '../../../core/http';
+import {
+  BusinessRuleError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+  fieldError,
+  skipTake,
+} from '../../../core/http';
 import { actorFrom, recordAudit } from '../../audit';
 import { listForOwner, syncAttachments } from '../../files';
 import { availableBalance, currentAccountOf } from '../accounts/service';
 import { act, isEligible, snapshotSteps, type ApprovalAction } from '../approvals/engine';
+import { BASE_CURRENCY, toLkr, type Currency } from '../currency';
 import { formatLkr } from '../format';
 import { canViewExpense } from './access';
 import type { expenseInput, listAllQuery } from './schemas';
@@ -20,7 +29,9 @@ type ListQuery = z.output<typeof listAllQuery>;
 
 const summaryInclude = {
   project: { select: { id: true, code: true, name: true } },
-  bankAccount: { select: { id: true, type: true, name: true, bankName: true, accountNumber: true } },
+  bankAccount: {
+    select: { id: true, type: true, name: true, bankName: true, accountNumber: true, currency: true },
+  },
   category: { select: { id: true, code: true, name: true, parent: { select: { name: true } } } },
 } as const satisfies Prisma.ExpenseInclude;
 
@@ -32,14 +43,21 @@ function dateOnly(d: Date): string {
 
 async function userRefs(ids: (string | null | undefined)[]) {
   const unique = [...new Set(ids.filter((x): x is string => !!x))];
-  const users = await prisma.user.findMany({ where: { id: { in: unique } }, select: { id: true, fullName: true } });
+  const users = await prisma.user.findMany({
+    where: { id: { in: unique } },
+    select: { id: true, fullName: true },
+  });
   return new Map(users.map((u) => [u.id, u]));
 }
 
 async function toSummaries(rows: SummaryRow[]) {
   const users = await userRefs(rows.map((r) => r.submittedById));
   const steps = await prisma.expenseApprovalStep.findMany({
-    where: { OR: rows.filter((r) => r.currentLevel !== null).map((r) => ({ expenseId: r.id, cycle: r.currentCycle, levelNo: r.currentLevel as number })) },
+    where: {
+      OR: rows
+        .filter((r) => r.currentLevel !== null)
+        .map((r) => ({ expenseId: r.id, cycle: r.currentCycle, levelNo: r.currentLevel as number })),
+    },
     select: { expenseId: true, label: true },
   });
   const stepLabel = new Map(steps.map((s) => [s.expenseId, s.label]));
@@ -51,10 +69,17 @@ async function toSummaries(rows: SummaryRow[]) {
     adjustmentDirection: r.adjustmentDirection,
     scope: r.scope,
     project: r.project,
-    category: { id: r.category.id, code: r.category.code, name: r.category.name, parentName: r.category.parent?.name ?? null },
+    category: {
+      id: r.category.id,
+      code: r.category.code,
+      name: r.category.name,
+      parentName: r.category.parent?.name ?? null,
+    },
     expenseDate: dateOnly(r.expenseDate),
     amount: r.amount.toFixed(2),
     currency: r.currency,
+    exchangeRate: r.exchangeRate?.toFixed(4) ?? null,
+    amountLkr: r.amountLkr.toFixed(2),
     description: r.description,
     payeeName: r.payeeName,
     status: r.status,
@@ -92,17 +117,44 @@ interface EntryData {
   categoryId: string;
   payeeName: string;
   payeeDetails: string | null;
+  currency: string;
+  exchangeRate: Prisma.Decimal | null;
+  amountLkr: Prisma.Decimal;
 }
 
-async function validateCategory(tx: Tx, categoryId: string | null | undefined, kind: Expense['requestType'], scope: Expense['scope']) {
+/**
+ * Currency columns for a request. A rate (LKR per 1 USD) is required for non-LKR amounts so approval
+ * bands, LKR balances and reports always have an LKR value.
+ */
+function currencyData(input: ExpenseInput, currency: Currency) {
+  if (currency === BASE_CURRENCY)
+    return { currency, exchangeRate: null, amountLkr: new Prisma.Decimal(input.amount) };
+  if (!input.exchangeRate)
+    throw fieldError('exchangeRate', `Enter the conversion rate (LKR per 1 ${currency})`);
+  const exchangeRate = new Prisma.Decimal(input.exchangeRate);
+  return { currency, exchangeRate, amountLkr: toLkr(input.amount, currency, exchangeRate) };
+}
+
+async function validateCategory(
+  tx: Tx,
+  categoryId: string | null | undefined,
+  kind: Expense['requestType'],
+  scope: Expense['scope'],
+) {
   if (!categoryId) throw fieldError('categoryId', 'Choose a category');
-  const category = await tx.expenseCategory.findUnique({ where: { id: categoryId }, include: { parent: true } });
+  const category = await tx.expenseCategory.findUnique({
+    where: { id: categoryId },
+    include: { parent: true },
+  });
   if (!category || !category.isActive || (category.parent && !category.parent.isActive)) {
     throw fieldError('categoryId', 'Category not found or inactive');
   }
   if (category.kind !== kind) throw fieldError('categoryId', 'This category cannot be used here');
   if (category.appliesTo !== 'BOTH' && category.appliesTo !== scope) {
-    throw fieldError('categoryId', `This category applies to ${category.appliesTo.toLowerCase()} expenses only`);
+    throw fieldError(
+      'categoryId',
+      `This category applies to ${category.appliesTo.toLowerCase()} expenses only`,
+    );
   }
   const children = await tx.expenseCategory.count({ where: { parentId: category.id, isActive: true } });
   if (children > 0) throw fieldError('categoryId', 'Choose a sub-category');
@@ -113,13 +165,20 @@ async function validateCategory(tx: Tx, categoryId: string | null | undefined, k
  * Account for a top-up or adjustment: the caller's own office account by default.
  * Any other account (including a company account) needs account.manage.
  */
-async function resolveTargetAccount(tx: Tx, auth: AuthContext, bankAccountId: string | null | undefined, allowCompany: boolean) {
+async function resolveTargetAccount(
+  tx: Tx,
+  auth: AuthContext,
+  bankAccountId: string | null | undefined,
+  allowCompany: boolean,
+) {
   const own = await currentAccountOf(tx, auth.user.id);
   const id = bankAccountId ?? own?.id;
-  if (!id) throw fieldError('bankAccountId', 'No office account is assigned to you. Ask Finance to set one up.');
+  if (!id)
+    throw fieldError('bankAccountId', 'No office account is assigned to you. Ask Finance to set one up.');
   const account = await tx.bankAccount.findUnique({ where: { id } });
   if (!account || !account.isActive) throw fieldError('bankAccountId', 'Account not found or inactive');
-  if (account.type === 'COMPANY' && !allowCompany) throw fieldError('bankAccountId', 'Choose an office (user) account');
+  if (account.type === 'COMPANY' && !allowCompany)
+    throw fieldError('bankAccountId', 'Choose an office (user) account');
   const isOwn = own?.id === account.id;
   if (!isOwn && !auth.permissions.has('account.manage')) {
     throw new ForbiddenError('You can only raise this for your own office account');
@@ -132,7 +191,8 @@ function todayColombo(): string {
 }
 
 async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Promise<EntryData> {
-  if (!canRaise(auth, input.requestType)) throw new ForbiddenError('You are not allowed to raise this request');
+  if (!canRaise(auth, input.requestType))
+    throw new ForbiddenError('You are not allowed to raise this request');
 
   if (input.requestType === 'TOP_UP') {
     const account = await resolveTargetAccount(tx, auth, input.bankAccountId, false);
@@ -140,8 +200,13 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
       where: { kind: 'TOP_UP', isActive: true, children: { none: { isActive: true } } },
       orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
     });
-    if (!category) throw new BusinessRuleError('No top-up category is set up. Ask an administrator to add one.');
+    if (!category)
+      throw new BusinessRuleError('No top-up category is set up. Ask an administrator to add one.');
+    // Office accounts are LKR, so a top-up is always the LKR amount the account receives.
+    if (input.currency !== BASE_CURRENCY)
+      throw fieldError('currency', 'Top-ups are in LKR (the office account currency)');
     return {
+      ...currencyData(input, BASE_CURRENCY),
       requestType: 'TOP_UP',
       paymentSource: 'MAIN_ACCOUNT',
       bankAccountId: account.id,
@@ -156,10 +221,16 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
 
   if (input.requestType === 'ADJUSTMENT') {
     const account = await resolveTargetAccount(tx, auth, input.bankAccountId, true);
-    if (!input.adjustmentDirection) throw fieldError('adjustmentDirection', 'Choose money out (charge) or money in (interest)');
+    if (!input.adjustmentDirection)
+      throw fieldError('adjustmentDirection', 'Choose money out (charge) or money in (interest)');
     const category = await validateCategory(tx, input.categoryId, 'ADJUSTMENT', 'GENERAL');
-    if (input.expenseDate > todayColombo()) throw fieldError('expenseDate', 'The statement date cannot be in the future');
+    if (input.expenseDate > todayColombo())
+      throw fieldError('expenseDate', 'The statement date cannot be in the future');
+    // An adjustment corrects the account's own statement, so it is in the account's currency.
+    if (input.currency !== account.currency)
+      throw fieldError('currency', `Adjustments on this account are in ${account.currency}`);
     return {
+      ...currencyData(input, account.currency as Currency),
       requestType: 'ADJUSTMENT',
       paymentSource: account.type === 'USER' ? 'USER_ACCOUNT' : 'MAIN_ACCOUNT',
       bankAccountId: account.id,
@@ -178,7 +249,10 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
   if (input.paymentSource === 'USER_ACCOUNT') {
     const account = await currentAccountOf(tx, auth.user.id);
     if (!account || !account.isActive) {
-      throw fieldError('paymentSource', 'No office account is assigned to you. Choose the company account or ask Finance.');
+      throw fieldError(
+        'paymentSource',
+        'No office account is assigned to you. Choose the company account or ask Finance.',
+      );
     }
     bankAccountId = account.id;
   }
@@ -193,6 +267,7 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
   const payeeName = input.payeeName?.trim() ?? '';
   if (payeeName.length < 2) throw fieldError('payeeName', 'Enter the payee');
   return {
+    ...currencyData(input, input.currency),
     requestType: 'EXPENSE',
     paymentSource: input.paymentSource,
     bankAccountId,
@@ -205,16 +280,19 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
   };
 }
 
-/** Office-account expenses may not exceed the available balance (balance − pending/approved commitments). */
+/**
+ * Office-account expenses may not exceed the available balance (balance − pending/approved commitments).
+ * Office accounts are LKR, so the LKR value is checked (a USD expense uses its rate).
+ */
 async function assertWithinBalance(
   tx: Tx,
-  e: Pick<Expense, 'requestType' | 'paymentSource' | 'bankAccountId'> & { amount: Prisma.Decimal },
+  e: Pick<Expense, 'requestType' | 'paymentSource' | 'bankAccountId' | 'amountLkr'>,
   selfId?: string,
 ): Promise<void> {
   if (e.requestType !== 'EXPENSE' || e.paymentSource !== 'USER_ACCOUNT' || !e.bankAccountId) return;
   const account = await tx.bankAccount.findUniqueOrThrow({ where: { id: e.bankAccountId } });
   const available = await availableBalance(tx, account, selfId);
-  if (e.amount.greaterThan(available)) {
+  if (e.amountLkr.greaterThan(available)) {
     throw new BusinessRuleError(
       `The amount is more than the available balance of your office account (${formatLkr(available)}). Request a top-up first, or pay from the company account.`,
       { available: available.toFixed(2) },
@@ -233,6 +311,9 @@ function snapshotForAudit(e: Expense) {
     categoryId: e.categoryId,
     expenseDate: dateOnly(e.expenseDate),
     amount: e.amount.toFixed(2),
+    currency: e.currency,
+    exchangeRate: e.exchangeRate?.toFixed(4) ?? null,
+    amountLkr: e.amountLkr.toFixed(2),
     description: e.description,
     payeeName: e.payeeName,
     payeeDetails: e.payeeDetails,
@@ -241,19 +322,29 @@ function snapshotForAudit(e: Expense) {
 }
 
 function assertSubmitter(auth: AuthContext, e: Expense): void {
-  if (e.submittedById !== auth.user.id) throw new ForbiddenError('Only the person who raised this request can change it');
+  if (e.submittedById !== auth.user.id)
+    throw new ForbiddenError('Only the person who raised this request can change it');
   if (!canRaise(auth, e.requestType)) throw new ForbiddenError('You are not allowed to raise this request');
 }
 
 function assertVersion(e: Expense, version: number): void {
   if (e.version !== version) {
-    throw new ConflictError('This expense was changed elsewhere. Refresh and try again.', { currentVersion: e.version });
+    throw new ConflictError('This expense was changed elsewhere. Refresh and try again.', {
+      currentVersion: e.version,
+    });
   }
 }
 
 /** Bumps the version only if it still matches (optimistic concurrency). */
-async function bumpVersion(tx: Tx, e: Expense, data: Prisma.ExpenseUpdateManyMutationInput & { projectId?: string | null; categoryId?: string }) {
-  const r = await tx.expense.updateMany({ where: { id: e.id, version: e.version }, data: { ...data, version: { increment: 1 } } });
+async function bumpVersion(
+  tx: Tx,
+  e: Expense,
+  data: Prisma.ExpenseUpdateManyMutationInput & { projectId?: string | null; categoryId?: string },
+) {
+  const r = await tx.expense.updateMany({
+    where: { id: e.id, version: e.version },
+    data: { ...data, version: { increment: 1 } },
+  });
   if (r.count !== 1) throw new ConflictError('This expense was changed elsewhere. Refresh and try again.');
   return tx.expense.findUniqueOrThrow({ where: { id: e.id } });
 }
@@ -261,11 +352,17 @@ async function bumpVersion(tx: Tx, e: Expense, data: Prisma.ExpenseUpdateManyMut
 // ───────────── Commands ─────────────
 
 async function submitInTx(tx: Tx, auth: AuthContext, e: Expense): Promise<Expense> {
-  if (e.status !== 'DRAFT' && e.status !== 'RETURNED') throw new BusinessRuleError('Only drafts or returned expenses can be submitted');
+  if (e.status !== 'DRAFT' && e.status !== 'RETURNED')
+    throw new BusinessRuleError('Only drafts or returned expenses can be submitted');
   await assertWithinBalance(tx, e, e.id);
   if (e.requestType === 'ADJUSTMENT') {
-    const proofs = await tx.file.count({ where: { ownerType: EXPENSE_OWNER, ownerId: e.id, status: 'READY' } });
-    if (proofs === 0) throw new BusinessRuleError('Attach proof (bank statement or bank advice) before submitting the adjustment');
+    const proofs = await tx.file.count({
+      where: { ownerType: EXPENSE_OWNER, ownerId: e.id, status: 'READY' },
+    });
+    if (proofs === 0)
+      throw new BusinessRuleError(
+        'Attach proof (bank statement or bank advice) before submitting the adjustment',
+      );
   }
   const { ruleId, cycle, startLevel } = await snapshotSteps(tx, e);
   const updated = await bumpVersion(tx, e, {
@@ -290,7 +387,7 @@ export async function create(auth: AuthContext, input: ExpenseInput & { submit: 
   const e = await prisma.$transaction(async (tx) => {
     const data = await validateInput(tx, auth, input);
     const amount = new Prisma.Decimal(input.amount);
-    await assertWithinBalance(tx, { ...data, amount });
+    await assertWithinBalance(tx, data);
     const row = await tx.expense.create({
       data: {
         ...data,
@@ -300,11 +397,24 @@ export async function create(auth: AuthContext, input: ExpenseInput & { submit: 
         submittedById: auth.user.id,
       },
     });
-    await syncAttachments(tx, { ownerType: EXPENSE_OWNER, ownerId: row.id, fileIds: input.fileIds, uploaderId: auth.user.id, kinds: [...EXPENSE_FILE_KINDS] });
-    await recordAudit(tx, { ...actorFrom(auth), action: 'expense.created', entityType: 'Expense', entityId: row.id, after: snapshotForAudit(row) });
+    await syncAttachments(tx, {
+      ownerType: EXPENSE_OWNER,
+      ownerId: row.id,
+      fileIds: input.fileIds,
+      uploaderId: auth.user.id,
+      kinds: [...EXPENSE_FILE_KINDS],
+    });
+    await recordAudit(tx, {
+      ...actorFrom(auth),
+      action: 'expense.created',
+      entityType: 'Expense',
+      entityId: row.id,
+      after: snapshotForAudit(row),
+    });
     return input.submit ? submitInTx(tx, auth, row) : row;
   });
-  if (e.status === 'PENDING_APPROVAL') events.emit('expense.submitted', { expenseId: e.id, actorId: auth.user.id });
+  if (e.status === 'PENDING_APPROVAL')
+    events.emit('expense.submitted', { expenseId: e.id, actorId: auth.user.id });
   return getDetail(auth, e.id);
 }
 
@@ -313,21 +423,30 @@ export async function update(auth: AuthContext, id: string, input: ExpenseInput 
     const e = await tx.expense.findUnique({ where: { id } });
     if (!e) throw new NotFoundError('Expense not found');
     assertSubmitter(auth, e);
-    if (e.status !== 'DRAFT' && e.status !== 'RETURNED') throw new BusinessRuleError('Only drafts or returned expenses can be edited');
+    if (e.status !== 'DRAFT' && e.status !== 'RETURNED')
+      throw new BusinessRuleError('Only drafts or returned expenses can be edited');
     assertVersion(e, input.version);
     if (input.requestType !== e.requestType) {
-      throw new BusinessRuleError('The request type cannot be changed. Withdraw this one and raise a new request.');
+      throw new BusinessRuleError(
+        'The request type cannot be changed. Withdraw this one and raise a new request.',
+      );
     }
     const data = await validateInput(tx, auth, input);
     const amount = new Prisma.Decimal(input.amount);
-    await assertWithinBalance(tx, { ...data, amount }, e.id);
+    await assertWithinBalance(tx, data, e.id);
     const updated = await bumpVersion(tx, e, {
       ...data,
       expenseDate: new Date(`${input.expenseDate}T00:00:00Z`),
       amount,
       description: input.description,
     });
-    await syncAttachments(tx, { ownerType: EXPENSE_OWNER, ownerId: id, fileIds: input.fileIds, uploaderId: auth.user.id, kinds: [...EXPENSE_FILE_KINDS] });
+    await syncAttachments(tx, {
+      ownerType: EXPENSE_OWNER,
+      ownerId: id,
+      fileIds: input.fileIds,
+      uploaderId: auth.user.id,
+      kinds: [...EXPENSE_FILE_KINDS],
+    });
     await recordAudit(tx, {
       ...actorFrom(auth),
       action: 'expense.updated',
@@ -358,9 +477,14 @@ export async function discard(auth: AuthContext, id: string, version: number) {
     const e = await tx.expense.findUnique({ where: { id } });
     if (!e) throw new NotFoundError('Expense not found');
     assertSubmitter(auth, e);
-    if (e.status !== 'DRAFT' && e.status !== 'RETURNED') throw new BusinessRuleError('Only drafts or returned expenses can be withdrawn');
+    if (e.status !== 'DRAFT' && e.status !== 'RETURNED')
+      throw new BusinessRuleError('Only drafts or returned expenses can be withdrawn');
     assertVersion(e, version);
-    await bumpVersion(tx, e, { status: 'CANCELLED', cancelledAt: new Date(), cancelReason: 'Withdrawn by submitter' });
+    await bumpVersion(tx, e, {
+      status: 'CANCELLED',
+      cancelledAt: new Date(),
+      cancelReason: 'Withdrawn by submitter',
+    });
     await recordAudit(tx, {
       ...actorFrom(auth),
       action: 'expense.withdrawn',
@@ -378,7 +502,8 @@ export async function cancelApproved(auth: AuthContext, id: string, version: num
   await prisma.$transaction(async (tx) => {
     const e = await tx.expense.findUnique({ where: { id } });
     if (!e) throw new NotFoundError('Expense not found');
-    if (e.status !== 'APPROVED') throw new BusinessRuleError('Only approved expenses that are not yet paid can be cancelled');
+    if (e.status !== 'APPROVED')
+      throw new BusinessRuleError('Only approved expenses that are not yet paid can be cancelled');
     assertVersion(e, version);
     await bumpVersion(tx, e, { status: 'CANCELLED', cancelledAt: new Date(), cancelReason: reason });
     await recordAudit(tx, {
@@ -395,9 +520,17 @@ export async function cancelApproved(auth: AuthContext, id: string, version: num
   return getDetail(auth, id);
 }
 
-export async function approvalAction(auth: AuthContext, id: string, action: ApprovalAction, version: number, comment?: string) {
+export async function approvalAction(
+  auth: AuthContext,
+  id: string,
+  action: ApprovalAction,
+  version: number,
+  comment?: string,
+) {
   if ((action === 'reject' || action === 'return') && (!comment || comment.trim().length === 0)) {
-    throw new ValidationError('A comment is required', { body: { formErrors: [], fieldErrors: { comment: ['A comment is required'] } } });
+    throw new ValidationError('A comment is required', {
+      body: { formErrors: [], fieldErrors: { comment: ['A comment is required'] } },
+    });
   }
   const result = await prisma.$transaction(
     (tx) =>
@@ -413,7 +546,8 @@ export async function approvalAction(auth: AuthContext, id: string, action: Appr
   );
   const base = { expenseId: id, actorId: auth.user.id };
   if (action === 'approve') {
-    if (result.finalApproval && result.referenceNo) events.emit('expense.approved', { ...base, referenceNo: result.referenceNo });
+    if (result.finalApproval && result.referenceNo)
+      events.emit('expense.approved', { ...base, referenceNo: result.referenceNo });
     else events.emit('expense.stepApproved', { ...base, levelNo: result.levelNo });
   } else if (action === 'reject') {
     events.emit('expense.rejected', { ...base, comment: comment ?? '' });
@@ -427,11 +561,17 @@ export async function approvalAction(auth: AuthContext, id: string, action: Appr
  * Who records the payment: the submitter for expenses paid from their office account (Finance may also do it);
  * Finance for company-account expenses and top-ups. Adjustments are posted on approval and never paid.
  */
-export function canPay(auth: AuthContext, e: Pick<Expense, 'requestType' | 'paymentSource' | 'submittedById'>): boolean {
+export function canPay(
+  auth: AuthContext,
+  e: Pick<Expense, 'requestType' | 'paymentSource' | 'submittedById'>,
+): boolean {
   if (e.requestType === 'ADJUSTMENT') return false;
   if (auth.permissions.has('expense.payment.record')) return true;
   return (
-    e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT' && e.submittedById === auth.user.id && auth.permissions.has('expense.create')
+    e.requestType === 'EXPENSE' &&
+    e.paymentSource === 'USER_ACCOUNT' &&
+    e.submittedById === auth.user.id &&
+    auth.permissions.has('expense.create')
   );
 }
 
@@ -445,12 +585,14 @@ function buildWhere(q: Partial<ListQuery>): Prisma.ExpenseWhereInput {
   if (q.bankAccountId) and.push({ bankAccountId: q.bankAccountId });
   if (q.scope) and.push({ scope: q.scope });
   if (q.projectId) and.push({ projectId: q.projectId });
-  if (q.categoryId) and.push({ OR: [{ categoryId: q.categoryId }, { category: { parentId: q.categoryId } }] });
+  if (q.categoryId)
+    and.push({ OR: [{ categoryId: q.categoryId }, { category: { parentId: q.categoryId } }] });
   if (q.submittedById) and.push({ submittedById: q.submittedById });
   if (q.from) and.push({ expenseDate: { gte: new Date(`${q.from}T00:00:00Z`) } });
   if (q.to) and.push({ expenseDate: { lte: new Date(`${q.to}T00:00:00Z`) } });
-  if (q.minAmount) and.push({ amount: { gte: new Prisma.Decimal(q.minAmount) } });
-  if (q.maxAmount) and.push({ amount: { lte: new Prisma.Decimal(q.maxAmount) } });
+  // Amount filters are in LKR so USD requests compare fairly.
+  if (q.minAmount) and.push({ amountLkr: { gte: new Prisma.Decimal(q.minAmount) } });
+  if (q.maxAmount) and.push({ amountLkr: { lte: new Prisma.Decimal(q.maxAmount) } });
   if (q.q) {
     and.push({
       OR: [
@@ -472,7 +614,9 @@ export async function list(q: ListQuery, restrictToUserId?: string) {
       where,
       include: summaryInclude,
       orderBy: [
-        NULLABLE_SORT.has(q.sort.field) ? { [q.sort.field]: { sort: q.sort.dir, nulls: 'last' } } : { [q.sort.field]: q.sort.dir },
+        NULLABLE_SORT.has(q.sort.field)
+          ? { [q.sort.field]: { sort: q.sort.dir, nulls: 'last' } }
+          : { [q.sort.field === 'amount' ? 'amountLkr' : q.sort.field]: q.sort.dir },
         { id: 'asc' },
       ],
       ...skipTake(q.page, q.pageSize),
@@ -488,15 +632,22 @@ export async function mySummary(userId: string) {
     by: ['status'],
     where: { submittedById: userId },
     _count: { _all: true },
-    _sum: { amount: true },
+    _sum: { amountLkr: true },
   });
-  return groups.map((g) => ({ status: g.status, count: g._count._all, total: (g._sum.amount ?? new Prisma.Decimal(0)).toFixed(2) }));
+  return groups.map((g) => ({
+    status: g.status,
+    count: g._count._all,
+    total: (g._sum.amountLkr ?? new Prisma.Decimal(0)).toFixed(2),
+  }));
 }
 
 /** Expenses where the caller is an eligible approver at the current level. */
 export async function pendingForApprover(auth: AuthContext) {
   if (!auth.permissions.has('expense.approve')) return [];
-  const myRoles = await prisma.userRole.findMany({ where: { userId: auth.user.id, role: { isActive: true } }, select: { roleId: true } });
+  const myRoles = await prisma.userRole.findMany({
+    where: { userId: auth.user.id, role: { isActive: true } },
+    select: { roleId: true },
+  });
   const roleIds = myRoles.map((r) => r.roleId);
   const candidates = await prisma.expense.findMany({
     where: {
@@ -510,7 +661,9 @@ export async function pendingForApprover(auth: AuthContext) {
   const mine = candidates.filter((e) => {
     const step = e.steps.find((s) => s.cycle === e.currentCycle && s.levelNo === e.currentLevel);
     if (!step || step.status !== 'PENDING') return false;
-    return step.approverType === 'USER' ? step.userId === auth.user.id : !!step.roleId && roleIds.includes(step.roleId);
+    return step.approverType === 'USER'
+      ? step.userId === auth.user.id
+      : !!step.roleId && roleIds.includes(step.roleId);
   });
   return toSummaries(mine);
 }
@@ -521,15 +674,28 @@ export async function getDetail(auth: AuthContext, id: string) {
     include: {
       ...summaryInclude,
       steps: { orderBy: [{ cycle: 'asc' }, { levelNo: 'asc' }] },
-      payment: { include: { bankAccount: { select: { id: true, type: true, name: true, bankName: true, accountNumber: true } } } },
+      payment: {
+        include: {
+          bankAccount: {
+            select: { id: true, type: true, name: true, bankName: true, accountNumber: true, currency: true },
+          },
+        },
+      },
     },
   });
   // 404 (not 403) so IDs of other people's expenses are not confirmed.
   if (!e || !(await canViewExpense(auth, e))) throw new NotFoundError('Expense not found');
 
   const [summary] = await toSummaries([e]);
-  const audits = await prisma.auditLog.findMany({ where: { entityType: 'Expense', entityId: id }, orderBy: { createdAt: 'asc' } });
-  const users = await userRefs([...e.steps.map((s) => s.actedById), ...audits.map((a) => a.actorId), e.payment?.recordedById]);
+  const audits = await prisma.auditLog.findMany({
+    where: { entityType: 'Expense', entityId: id },
+    orderBy: { createdAt: 'asc' },
+  });
+  const users = await userRefs([
+    ...e.steps.map((s) => s.actedById),
+    ...audits.map((a) => a.actorId),
+    e.payment?.recordedById,
+  ]);
   const attachments = await listForOwner(prisma, EXPENSE_OWNER, id);
 
   const isSubmitter = e.submittedById === auth.user.id && canRaise(auth, e.requestType);
@@ -568,9 +734,15 @@ export async function getDetail(auth: AuthContext, id: string) {
           accountRef: e.payment.accountRef,
           slipOrTxnNo: e.payment.slipOrTxnNo,
           amount: e.payment.amount.toFixed(2),
+          currency: e.payment.currency,
+          exchangeRate: e.payment.exchangeRate?.toFixed(4) ?? null,
+          amountLkr: e.payment.amountLkr.toFixed(2),
           slipFileId: e.payment.slipFileId,
           bankAccount: e.payment.bankAccount,
-          recordedBy: users.get(e.payment.recordedById) ?? { id: e.payment.recordedById, fullName: 'Unknown' },
+          recordedBy: users.get(e.payment.recordedById) ?? {
+            id: e.payment.recordedById,
+            fullName: 'Unknown',
+          },
           createdAt: e.payment.createdAt,
         }
       : null,

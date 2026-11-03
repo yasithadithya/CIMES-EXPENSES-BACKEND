@@ -2,6 +2,7 @@ import { Prisma, type ExpenseStatus } from '@prisma/client';
 import type { AuthContext } from '../../../core/auth';
 import { prisma } from '../../../core/db';
 import { PAID_FROM_PAYMENT_ACCOUNT } from '../accounts/service';
+import { BASE_CURRENCY } from '../currency';
 import { pendingForApprover } from '../expenses/service';
 
 export const SPEND_STATUSES: ExpenseStatus[] = ['APPROVED', 'PAID'];
@@ -47,14 +48,21 @@ function colomboEnd(date: string): Date {
   return new Date(`${date}T23:59:59.999+05:30`);
 }
 
-export function buildWhere(f: ReportFilters, defaultStatuses?: ExpenseStatus[], spendOnly = false): Prisma.ExpenseWhereInput {
+export function buildWhere(
+  f: ReportFilters,
+  defaultStatuses?: ExpenseStatus[],
+  spendOnly = false,
+): Prisma.ExpenseWhereInput {
   const and: Prisma.ExpenseWhereInput[] = [];
   // Always, so that filtering by "Adjustment" never counts interest (credit adjustments) as spend.
   if (spendOnly) and.push(SPEND_WHERE);
   if (f.paymentSource) and.push({ paymentSource: f.paymentSource });
   // The request's own account (office account, top-up target, adjusted account) or the account it was paid from
   // (company-account expenses and top-ups have the paying company account only on the payment).
-  if (f.bankAccountId) and.push({ OR: [{ bankAccountId: f.bankAccountId }, { payment: { is: { bankAccountId: f.bankAccountId } } }] });
+  if (f.bankAccountId)
+    and.push({
+      OR: [{ bankAccountId: f.bankAccountId }, { payment: { is: { bankAccountId: f.bankAccountId } } }],
+    });
   const statuses = f.status?.length ? f.status : defaultStatuses;
   if (statuses?.length) and.push({ status: { in: statuses } });
   if (f.from || f.to) {
@@ -66,11 +74,17 @@ export function buildWhere(f: ReportFilters, defaultStatuses?: ExpenseStatus[], 
         },
       });
     } else {
-      and.push({ [f.dateBasis]: { ...(f.from ? { gte: colomboStart(f.from) } : {}), ...(f.to ? { lte: colomboEnd(f.to) } : {}) } });
+      and.push({
+        [f.dateBasis]: {
+          ...(f.from ? { gte: colomboStart(f.from) } : {}),
+          ...(f.to ? { lte: colomboEnd(f.to) } : {}),
+        },
+      });
     }
   }
   if (f.projectId) and.push({ projectId: f.projectId });
-  if (f.categoryId) and.push({ OR: [{ categoryId: f.categoryId }, { category: { parentId: f.categoryId } }] });
+  if (f.categoryId)
+    and.push({ OR: [{ categoryId: f.categoryId }, { category: { parentId: f.categoryId } }] });
   if (f.requestType) and.push({ requestType: f.requestType });
   if (f.scope) and.push({ scope: f.scope });
   if (f.submittedById) and.push({ submittedById: f.submittedById });
@@ -82,9 +96,12 @@ export async function byUser(f: ReportFilters) {
     by: ['submittedById'],
     where: buildWhere(f, SPEND_STATUSES, true),
     _count: { _all: true },
-    _sum: { amount: true },
+    _sum: { amountLkr: true },
   });
-  const users = await prisma.user.findMany({ where: { id: { in: groups.map((g) => g.submittedById) } }, select: { id: true, fullName: true, username: true } });
+  const users = await prisma.user.findMany({
+    where: { id: { in: groups.map((g) => g.submittedById) } },
+    select: { id: true, fullName: true, username: true },
+  });
   const map = new Map(users.map((u) => [u.id, u]));
   return groups
     .map((g) => ({
@@ -92,7 +109,7 @@ export async function byUser(f: ReportFilters) {
       fullName: map.get(g.submittedById)?.fullName ?? 'Unknown',
       username: map.get(g.submittedById)?.username ?? '',
       count: g._count._all,
-      total: money(g._sum.amount),
+      total: money(g._sum.amountLkr),
     }))
     .sort((a, b) => Number(b.total) - Number(a.total));
 }
@@ -102,10 +119,13 @@ export async function byProject(f: ReportFilters) {
     by: ['projectId'],
     where: buildWhere(f, SPEND_STATUSES, true),
     _count: { _all: true },
-    _sum: { amount: true },
+    _sum: { amountLkr: true },
   });
   const ids = groups.map((g) => g.projectId).filter((x): x is string => !!x);
-  const projects = await prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, code: true, name: true, client: true } });
+  const projects = await prisma.project.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, code: true, name: true, client: true },
+  });
   const map = new Map(projects.map((p) => [p.id, p]));
   return groups
     .map((g) => {
@@ -116,7 +136,7 @@ export async function byProject(f: ReportFilters) {
         name: p?.name ?? 'General (no project)',
         client: p?.client ?? null,
         count: g._count._all,
-        total: money(g._sum.amount),
+        total: money(g._sum.amountLkr),
       };
     })
     .sort((a, b) => Number(b.total) - Number(a.total));
@@ -128,9 +148,11 @@ export async function byCategory(f: ReportFilters) {
     by: ['categoryId'],
     where: buildWhere(f, SPEND_STATUSES, true),
     _count: { _all: true },
-    _sum: { amount: true },
+    _sum: { amountLkr: true },
   });
-  const cats = await prisma.expenseCategory.findMany({ select: { id: true, code: true, name: true, parentId: true } });
+  const cats = await prisma.expenseCategory.findMany({
+    select: { id: true, code: true, name: true, parentId: true },
+  });
   const catMap = new Map(cats.map((c) => [c.id, c]));
   interface Node {
     categoryId: string;
@@ -145,19 +167,32 @@ export async function byCategory(f: ReportFilters) {
     let n = top.get(id);
     if (!n) {
       const c = catMap.get(id);
-      n = { categoryId: id, code: c?.code ?? '?', name: c?.name ?? 'Unknown', count: 0, total: ZERO, children: [] };
+      n = {
+        categoryId: id,
+        code: c?.code ?? '?',
+        name: c?.name ?? 'Unknown',
+        count: 0,
+        total: ZERO,
+        children: [],
+      };
       top.set(id, n);
     }
     return n;
   };
   for (const g of groups) {
     const c = catMap.get(g.categoryId);
-    const sum = g._sum.amount ?? ZERO;
+    const sum = g._sum.amountLkr ?? ZERO;
     if (c?.parentId) {
       const parent = ensureTop(c.parentId);
       parent.count += g._count._all;
       parent.total = parent.total.plus(sum);
-      parent.children.push({ categoryId: c.id, code: c.code, name: c.name, count: g._count._all, total: money(sum) });
+      parent.children.push({
+        categoryId: c.id,
+        code: c.code,
+        name: c.name,
+        count: g._count._all,
+        total: money(sum),
+      });
     } else {
       const n = ensureTop(g.categoryId);
       n.count += g._count._all;
@@ -165,7 +200,11 @@ export async function byCategory(f: ReportFilters) {
     }
   }
   return [...top.values()]
-    .map((n) => ({ ...n, total: money(n.total), children: n.children.sort((a, b) => Number(b.total) - Number(a.total)) }))
+    .map((n) => ({
+      ...n,
+      total: money(n.total),
+      children: n.children.sort((a, b) => Number(b.total) - Number(a.total)),
+    }))
     .sort((a, b) => Number(b.total) - Number(a.total));
 }
 
@@ -174,9 +213,9 @@ export async function byStatus(f: ReportFilters) {
     by: ['status'],
     where: buildWhere({ ...f, status: undefined }, undefined, true),
     _count: { _all: true },
-    _sum: { amount: true },
+    _sum: { amountLkr: true },
   });
-  return groups.map((g) => ({ status: g.status, count: g._count._all, total: money(g._sum.amount) }));
+  return groups.map((g) => ({ status: g.status, count: g._count._all, total: money(g._sum.amountLkr) }));
 }
 
 function stats(hours: number[]) {
@@ -184,13 +223,26 @@ function stats(hours: number[]) {
   const s = [...hours].sort((a, b) => a - b);
   const pick = (q: number) => s[Math.min(s.length - 1, Math.floor(q * (s.length - 1)))]!;
   const round = (n: number) => Math.round(n * 10) / 10;
-  return { count: s.length, avgHours: round(s.reduce((a, b) => a + b, 0) / s.length), medianHours: round(pick(0.5)), p90Hours: round(pick(0.9)) };
+  return {
+    count: s.length,
+    avgHours: round(s.reduce((a, b) => a + b, 0) / s.length),
+    medianHours: round(pick(0.5)),
+    p90Hours: round(pick(0.9)),
+  };
 }
 
 /** Approval turnaround: final submission → approval, plus per-level time (previous action → this action). */
 export async function turnaround(f: ReportFilters) {
   const rows = await prisma.expense.findMany({
-    where: { AND: [buildWhere({ ...f, dateBasis: f.dateBasis === 'expenseDate' ? 'approvedAt' : f.dateBasis }, SPEND_STATUSES), { approvedAt: { not: null } }] },
+    where: {
+      AND: [
+        buildWhere(
+          { ...f, dateBasis: f.dateBasis === 'expenseDate' ? 'approvedAt' : f.dateBasis },
+          SPEND_STATUSES,
+        ),
+        { approvedAt: { not: null } },
+      ],
+    },
     include: { steps: { orderBy: { levelNo: 'asc' } } },
   });
   const overall: number[] = [];
@@ -208,7 +260,9 @@ export async function turnaround(f: ReportFilters) {
   }
   return {
     overall: stats(overall),
-    byLevel: [...perLevel.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([level, hs]) => ({ level, ...stats(hs) })),
+    byLevel: [...perLevel.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([level, hs]) => ({ level, ...stats(hs) })),
   };
 }
 
@@ -220,7 +274,10 @@ const listInclude = {
 } as const;
 
 async function submitterNames(ids: string[]) {
-  const users = await prisma.user.findMany({ where: { id: { in: [...new Set(ids)] } }, select: { id: true, fullName: true } });
+  const users = await prisma.user.findMany({
+    where: { id: { in: [...new Set(ids)] } },
+    select: { id: true, fullName: true },
+  });
   return new Map(users.map((u) => [u.id, u.fullName]));
 }
 
@@ -235,7 +292,15 @@ export async function unpaid(f: ReportFilters, opts: { financeQueue?: boolean } 
     : {};
   const rows = await prisma.expense.findMany({
     where: {
-      AND: [buildWhere({ ...f, status: undefined, dateBasis: f.dateBasis === 'paidAt' ? 'approvedAt' : f.dateBasis }), { status: 'APPROVED' }, queue],
+      AND: [
+        buildWhere({
+          ...f,
+          status: undefined,
+          dateBasis: f.dateBasis === 'paidAt' ? 'approvedAt' : f.dateBasis,
+        }),
+        { status: 'APPROVED' },
+        queue,
+      ],
     },
     include: listInclude,
     orderBy: { approvedAt: 'asc' },
@@ -255,6 +320,8 @@ export async function unpaid(f: ReportFilters, opts: { financeQueue?: boolean } 
     paymentSource: r.paymentSource,
     bankAccount: r.bankAccount ? `${r.bankAccount.name} (${r.bankAccount.accountNumber})` : null,
     amount: r.amount.toFixed(2),
+    currency: r.currency,
+    amountLkr: r.amountLkr.toFixed(2),
     version: r.version,
   }));
 }
@@ -262,7 +329,16 @@ export async function unpaid(f: ReportFilters, opts: { financeQueue?: boolean } 
 /** Paid register: reference no., paid date, bank, slip/txn no. */
 export async function paidRegister(f: ReportFilters) {
   const rows = await prisma.expense.findMany({
-    where: { AND: [buildWhere({ ...f, status: ['PAID'], dateBasis: f.dateBasis === 'expenseDate' ? 'paidAt' : f.dateBasis }), { payment: { isNot: null } }] },
+    where: {
+      AND: [
+        buildWhere({
+          ...f,
+          status: ['PAID'],
+          dateBasis: f.dateBasis === 'expenseDate' ? 'paidAt' : f.dateBasis,
+        }),
+        { payment: { isNot: null } },
+      ],
+    },
     include: listInclude,
     orderBy: { paidAt: 'desc' },
   });
@@ -276,6 +352,12 @@ export async function paidRegister(f: ReportFilters) {
     requestType: r.requestType,
     slipOrTxnNo: r.payment?.slipOrTxnNo ?? '',
     amount: r.amount.toFixed(2),
+    currency: r.currency,
+    amountLkr: r.amountLkr.toFixed(2),
+    /** What left the paying account, in its currency */
+    paidAmount: (r.payment?.amount ?? r.amount).toFixed(2),
+    paidCurrency: r.payment?.currency ?? r.currency,
+    exchangeRate: (r.payment?.exchangeRate ?? r.exchangeRate)?.toFixed(4) ?? null,
     payeeName: r.payeeName,
     submittedBy: names.get(r.submittedById) ?? 'Unknown',
     project: r.project?.code ?? null,
@@ -292,7 +374,12 @@ export async function adjustments(f: ReportFilters) {
   const rows = await prisma.expense.findMany({
     where: {
       AND: [
-        buildWhere({ ...f, requestType: 'ADJUSTMENT', status: ['PAID'], dateBasis: f.dateBasis === 'paidAt' ? 'paidAt' : 'expenseDate' }),
+        buildWhere({
+          ...f,
+          requestType: 'ADJUSTMENT',
+          status: ['PAID'],
+          dateBasis: f.dateBasis === 'paidAt' ? 'paidAt' : 'expenseDate',
+        }),
         ...(f.direction ? [{ adjustmentDirection: f.direction }] : []),
         ...(f.accountType ? [{ bankAccount: { is: { type: f.accountType } } }] : []),
       ],
@@ -304,22 +391,30 @@ export async function adjustments(f: ReportFilters) {
   let debit = ZERO;
   let credit = ZERO;
   const lines = rows.map((r) => {
-    if (r.adjustmentDirection === 'CREDIT') credit = credit.plus(r.amount);
-    else debit = debit.plus(r.amount);
+    // Totals in LKR (adjustments on a USD account carry their rate).
+    if (r.adjustmentDirection === 'CREDIT') credit = credit.plus(r.amountLkr);
+    else debit = debit.plus(r.amountLkr);
     return {
       id: r.id,
       referenceNo: r.referenceNo,
       statementDate: r.expenseDate.toISOString().slice(0, 10),
       account: r.bankAccount ? `${r.bankAccount.name} (${r.bankAccount.accountNumber})` : '',
-      accountType: r.bankAccount?.type ?? (r.paymentSource === 'USER_ACCOUNT' ? ('USER' as const) : ('COMPANY' as const)),
+      accountType:
+        r.bankAccount?.type ??
+        (r.paymentSource === 'USER_ACCOUNT' ? ('USER' as const) : ('COMPANY' as const)),
       direction: r.adjustmentDirection ?? 'DEBIT',
       category: r.category.name,
       description: r.description,
       submittedBy: names.get(r.submittedById) ?? 'Unknown',
       amount: r.amount.toFixed(2),
+      currency: r.currency,
+      amountLkr: r.amountLkr.toFixed(2),
     };
   });
-  return { totals: { debit: money(debit), credit: money(credit), net: money(credit.minus(debit)) }, rows: lines };
+  return {
+    totals: { debit: money(debit), credit: money(credit), net: money(credit.minus(debit)) },
+    rows: lines,
+  };
 }
 
 /** Colombo calendar day (YYYY-MM-DD) of a timestamp. */
@@ -341,9 +436,21 @@ type MovementKind = 'TOP_UP_IN' | 'TOP_UP_OUT' | 'EXPENSE' | 'CREDIT' | 'CHARGE'
  * Adjustments are dated by the bank statement date; payments by the payment date. Paid/posted money only.
  */
 export async function accountBalances(f: ReportFilters) {
-  const accountSelect = { id: true, type: true, name: true, bankName: true, accountNumber: true, openingBalance: true, isActive: true } as const;
+  const accountSelect = {
+    id: true,
+    type: true,
+    name: true,
+    bankName: true,
+    accountNumber: true,
+    currency: true,
+    openingBalance: true,
+    isActive: true,
+  } as const;
   const accounts = await prisma.bankAccount.findMany({
-    where: { ...(f.accountType ? { type: f.accountType } : {}), ...(f.bankAccountId ? { id: f.bankAccountId } : {}) },
+    where: {
+      ...(f.accountType ? { type: f.accountType } : {}),
+      ...(f.bankAccountId ? { id: f.bankAccountId } : {}),
+    },
     select: accountSelect,
     orderBy: [{ type: 'desc' }, { name: 'asc' }],
   });
@@ -352,13 +459,16 @@ export async function accountBalances(f: ReportFilters) {
     ? await prisma.expense.findMany({
         where: {
           status: 'PAID',
-          OR: [{ bankAccountId: { in: ids } }, { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: { in: ids } } } }] }],
+          OR: [
+            { bankAccountId: { in: ids } },
+            { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: { in: ids } } } }] },
+          ],
         },
         include: {
           project: { select: { code: true } },
           category: { select: { name: true } },
           bankAccount: { select: { id: true, name: true, accountNumber: true } },
-          payment: { select: { bankAccountId: true, paidAt: true, slipOrTxnNo: true } },
+          payment: { select: { bankAccountId: true, paidAt: true, slipOrTxnNo: true, amount: true } },
         },
       })
     : [];
@@ -376,6 +486,8 @@ export async function accountBalances(f: ReportFilters) {
     accountId: string;
     account: string;
     accountType: 'USER' | 'COMPANY';
+    /** The account's currency (amount is in it) */
+    currency: string;
     kind: MovementKind;
     direction: 'IN' | 'OUT';
     description: string;
@@ -388,19 +500,38 @@ export async function accountBalances(f: ReportFilters) {
   const rows: Row[] = [];
 
   for (const e of expenses) {
-    const legs: { accountId: string; kind: MovementKind; day: string }[] = [];
+    // Each leg is in the currency of its account: the request's own account uses the LKR value
+    // (or the USD amount of an adjustment on a USD account); the paying account uses the payment amount.
+    const legs: { accountId: string; kind: MovementKind; day: string; amount: Prisma.Decimal }[] = [];
     const paidDay = colomboDay(e.payment?.paidAt ?? e.paidAt ?? e.expenseDate);
     if (e.bankAccountId && byId.has(e.bankAccountId)) {
+      const amount = byId.get(e.bankAccountId)!.currency === BASE_CURRENCY ? e.amountLkr : e.amount;
       if (e.requestType === 'ADJUSTMENT') {
-        legs.push({ accountId: e.bankAccountId, kind: e.adjustmentDirection === 'CREDIT' ? 'CREDIT' : 'CHARGE', day: e.expenseDate.toISOString().slice(0, 10) });
+        legs.push({
+          accountId: e.bankAccountId,
+          kind: e.adjustmentDirection === 'CREDIT' ? 'CREDIT' : 'CHARGE',
+          day: e.expenseDate.toISOString().slice(0, 10),
+          amount,
+        });
       } else {
-        legs.push({ accountId: e.bankAccountId, kind: e.requestType === 'TOP_UP' ? 'TOP_UP_IN' : 'EXPENSE', day: paidDay });
+        legs.push({
+          accountId: e.bankAccountId,
+          kind: e.requestType === 'TOP_UP' ? 'TOP_UP_IN' : 'EXPENSE',
+          day: paidDay,
+          amount,
+        });
       }
     }
     const from = e.payment?.bankAccountId;
-    const paidFromPaymentAccount = e.requestType !== 'ADJUSTMENT' && !(e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT');
+    const paidFromPaymentAccount =
+      e.requestType !== 'ADJUSTMENT' && !(e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT');
     if (from && from !== e.bankAccountId && paidFromPaymentAccount && byId.has(from)) {
-      legs.push({ accountId: from, kind: e.requestType === 'TOP_UP' ? 'TOP_UP_OUT' : 'EXPENSE', day: paidDay });
+      legs.push({
+        accountId: from,
+        kind: e.requestType === 'TOP_UP' ? 'TOP_UP_OUT' : 'EXPENSE',
+        day: paidDay,
+        amount: e.payment?.amount ?? e.amount,
+      });
     }
 
     for (const leg of legs) {
@@ -408,12 +539,12 @@ export async function accountBalances(f: ReportFilters) {
       const b = buckets.get(leg.accountId)!;
       const into = leg.kind === 'TOP_UP_IN' || leg.kind === 'CREDIT';
       if (f.from && leg.day < f.from) {
-        b.before = into ? b.before.plus(e.amount) : b.before.minus(e.amount);
+        b.before = into ? b.before.plus(leg.amount) : b.before.minus(leg.amount);
         continue;
       }
       b.active = true;
-      if (into) b.moneyIn = b.moneyIn.plus(e.amount);
-      else b.moneyOut = b.moneyOut.plus(e.amount);
+      if (into) b.moneyIn = b.moneyIn.plus(leg.amount);
+      else b.moneyOut = b.moneyOut.plus(leg.amount);
       const acct = byId.get(leg.accountId)!;
       rows.push({
         id: e.id,
@@ -422,6 +553,7 @@ export async function accountBalances(f: ReportFilters) {
         accountId: acct.id,
         account: label(acct),
         accountType: acct.type,
+        currency: acct.currency,
         kind: leg.kind,
         direction: into ? 'IN' : 'OUT',
         description:
@@ -434,13 +566,19 @@ export async function accountBalances(f: ReportFilters) {
         project: e.project?.code ?? null,
         submittedBy: names.get(e.submittedById) ?? 'Unknown',
         slipOrTxnNo: e.payment?.slipOrTxnNo ?? null,
-        amount: e.amount.toFixed(2),
+        amount: leg.amount.toFixed(2),
       });
     }
   }
-  rows.sort((a, b) => b.date.localeCompare(a.date) || (b.referenceNo ?? '').localeCompare(a.referenceNo ?? ''));
+  rows.sort(
+    (a, b) => b.date.localeCompare(a.date) || (b.referenceNo ?? '').localeCompare(a.referenceNo ?? ''),
+  );
 
-  const total = { opening: ZERO, moneyIn: ZERO, moneyOut: ZERO };
+  // Totals per currency: LKR and USD accounts are never added together.
+  const totals = new Map<
+    string,
+    { opening: Prisma.Decimal; moneyIn: Prisma.Decimal; moneyOut: Prisma.Decimal }
+  >();
   const lines = accounts
     // Inactive accounts only when something happened on them or they still hold money.
     .filter((a) => {
@@ -450,13 +588,17 @@ export async function accountBalances(f: ReportFilters) {
     .map((a) => {
       const b = buckets.get(a.id)!;
       const opening = a.openingBalance.plus(b.before);
-      total.opening = total.opening.plus(opening);
-      total.moneyIn = total.moneyIn.plus(b.moneyIn);
-      total.moneyOut = total.moneyOut.plus(b.moneyOut);
+      const total = totals.get(a.currency) ?? { opening: ZERO, moneyIn: ZERO, moneyOut: ZERO };
+      totals.set(a.currency, {
+        opening: total.opening.plus(opening),
+        moneyIn: total.moneyIn.plus(b.moneyIn),
+        moneyOut: total.moneyOut.plus(b.moneyOut),
+      });
       return {
         accountId: a.id,
         account: label(a),
         accountType: a.type,
+        currency: a.currency,
         bankName: a.bankName,
         opening: money(opening),
         moneyIn: money(b.moneyIn),
@@ -464,13 +606,23 @@ export async function accountBalances(f: ReportFilters) {
         closing: money(opening.plus(b.moneyIn).minus(b.moneyOut)),
       };
     });
+  const totalFor = (currency: string) => {
+    const t = totals.get(currency) ?? { opening: ZERO, moneyIn: ZERO, moneyOut: ZERO };
+    return {
+      currency,
+      opening: money(t.opening),
+      moneyIn: money(t.moneyIn),
+      moneyOut: money(t.moneyOut),
+      closing: money(t.opening.plus(t.moneyIn).minus(t.moneyOut)),
+    };
+  };
   return {
-    totals: {
-      opening: money(total.opening),
-      moneyIn: money(total.moneyIn),
-      moneyOut: money(total.moneyOut),
-      closing: money(total.opening.plus(total.moneyIn).minus(total.moneyOut)),
-    },
+    /** LKR accounts only */
+    totals: totalFor(BASE_CURRENCY),
+    /** One line per currency present (LKR first) */
+    totalsByCurrency: [...totals.keys()]
+      .sort((a, b) => (a === BASE_CURRENCY ? -1 : b === BASE_CURRENCY ? 1 : a.localeCompare(b)))
+      .map(totalFor),
     accounts: lines,
     rows,
   };
@@ -489,8 +641,8 @@ function toColomboDate(d: Date): string {
 }
 
 async function sumCount(where: Prisma.ExpenseWhereInput) {
-  const r = await prisma.expense.aggregate({ where, _count: { _all: true }, _sum: { amount: true } });
-  return { count: r._count._all, total: money(r._sum.amount) };
+  const r = await prisma.expense.aggregate({ where, _count: { _all: true }, _sum: { amountLkr: true } });
+  return { count: r._count._all, total: money(r._sum.amountLkr) };
 }
 
 export async function directorDashboard(auth: AuthContext) {
@@ -499,15 +651,19 @@ export async function directorDashboard(auth: AuthContext) {
   const [mine, pendingAll, approvedThisMonth, paidThisMonth, awaitingPayment] = await Promise.all([
     pendingForApprover(auth),
     sumCount({ status: 'PENDING_APPROVAL' }),
-    sumCount({ AND: [SPEND_WHERE, { approvedAt: { gte: monthStart }, status: { in: ['APPROVED', 'PAID'] } }] }),
+    sumCount({
+      AND: [SPEND_WHERE, { approvedAt: { gte: monthStart }, status: { in: ['APPROVED', 'PAID'] } }],
+    }),
     sumCount({ AND: [SPEND_WHERE, { paidAt: { gte: monthStart }, status: 'PAID' }] }),
     sumCount({ status: 'APPROVED', requestType: { not: 'ADJUSTMENT' } }),
   ]);
 
-  const trendRows = await prisma.$queryRaw<{ month: string; approved: Prisma.Decimal | null; paid: Prisma.Decimal | null }[]>(Prisma.sql`
+  const trendRows = await prisma.$queryRaw<
+    { month: string; approved: Prisma.Decimal | null; paid: Prisma.Decimal | null }[]
+  >(Prisma.sql`
     SELECT to_char(date_trunc('month', ("approvedAt" AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Colombo'), 'YYYY-MM') AS month,
-           SUM("amount") AS approved,
-           SUM(CASE WHEN "status" = 'PAID' THEN "amount" ELSE 0 END) AS paid
+           SUM("amountLkr") AS approved,
+           SUM(CASE WHEN "status" = 'PAID' THEN "amountLkr" ELSE 0 END) AS paid
     FROM "Expense"
     WHERE "approvedAt" >= ${yearAgo} AND "status" IN ('APPROVED', 'PAID')
       AND ("requestType" = 'EXPENSE' OR ("requestType" = 'ADJUSTMENT' AND "adjustmentDirection" = 'DEBIT'))
@@ -526,15 +682,22 @@ export async function directorDashboard(auth: AuthContext) {
 
   return {
     kpis: {
-      pendingMine: { count: mine.length, total: money(mine.reduce((a, e) => a.plus(e.amount), ZERO)) },
+      pendingMine: { count: mine.length, total: money(mine.reduce((a, e) => a.plus(e.amountLkr), ZERO)) },
       pendingAll,
       approvedThisMonth,
       paidThisMonth,
       awaitingPayment,
     },
     monthlyTrend,
-    spendByCategory: byCat.map((c) => ({ categoryId: c.categoryId, code: c.code, name: c.name, total: c.total })),
-    spendByProject: byProj.slice(0, 8).map((p) => ({ projectId: p.projectId, code: p.code, name: p.name, total: p.total })),
+    spendByCategory: byCat.map((c) => ({
+      categoryId: c.categoryId,
+      code: c.code,
+      name: c.name,
+      total: c.total,
+    })),
+    spendByProject: byProj
+      .slice(0, 8)
+      .map((p) => ({ projectId: p.projectId, code: p.code, name: p.name, total: p.total })),
     needsMyApproval: mine.slice(0, 10),
   };
 }

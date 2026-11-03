@@ -15,10 +15,9 @@ interface FormatFacts {
 }
 
 /** Most specific active format wins (category > scope > type), then priority. Same rule as the approval matrix. */
-export function selectFormat<F extends Pick<ReferenceFormat, 'id' | 'requestType' | 'scope' | 'categoryId' | 'priority' | 'isActive'>>(
-  formats: F[],
-  e: FormatFacts,
-): F | null {
+export function selectFormat<
+  F extends Pick<ReferenceFormat, 'id' | 'requestType' | 'scope' | 'categoryId' | 'priority' | 'isActive'>,
+>(formats: F[], e: FormatFacts): F | null {
   let best: { f: F; key: number[] } | null = null;
   for (const f of formats) {
     if (!f.isActive) continue;
@@ -55,11 +54,18 @@ export async function nextSequence(tx: Tx, scopeKey: string): Promise<number> {
  */
 export async function generateReference(
   tx: Tx,
-  expense: { requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT'; scope: 'PROJECT' | 'GENERAL'; categoryId: string; projectId: string | null },
+  expense: {
+    requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
+    scope: 'PROJECT' | 'GENERAL';
+    categoryId: string;
+    projectId: string | null;
+  },
   date: Date,
 ): Promise<{ referenceNo: string; formatId: string | null; template: string }> {
   const category = await tx.expenseCategory.findUniqueOrThrow({ where: { id: expense.categoryId } });
-  const project = expense.projectId ? await tx.project.findUnique({ where: { id: expense.projectId } }) : null;
+  const project = expense.projectId
+    ? await tx.project.findUnique({ where: { id: expense.projectId } })
+    : null;
   const formats = await tx.referenceFormat.findMany({ where: { isActive: true } });
   const format = selectFormat(formats, { ...expense, categoryParentId: category.parentId });
   const template = format?.template ?? DEFAULT_TEMPLATE;
@@ -95,7 +101,9 @@ export interface FormatInput {
 function assertTemplate(template: string): void {
   const v = validateTemplate(template);
   if (!v.ok) {
-    throw new ValidationError('Invalid template', { body: { formErrors: [], fieldErrors: { template: v.errors } } });
+    throw new ValidationError('Invalid template', {
+      body: { formErrors: [], fieldErrors: { template: v.errors } },
+    });
   }
 }
 
@@ -112,14 +120,19 @@ async function assertUniqueMatch(tx: Tx, input: FormatInput, selfId?: string): P
     },
   });
   if (clash) {
-    throw new BusinessRuleError(`Format "${clash.name}" already covers the same type/scope/category with the same priority`);
+    throw new BusinessRuleError(
+      `Format "${clash.name}" already covers the same type/scope/category with the same priority`,
+    );
   }
 }
 
 const include = { category: { select: { id: true, code: true, name: true } } } as const;
 
 export function list() {
-  return prisma.referenceFormat.findMany({ include, orderBy: [{ isActive: 'desc' }, { priority: 'desc' }, { name: 'asc' }] });
+  return prisma.referenceFormat.findMany({
+    include,
+    orderBy: [{ isActive: 'desc' }, { priority: 'desc' }, { name: 'asc' }],
+  });
 }
 
 export async function create(input: FormatInput, actor: AuditActor) {
@@ -127,7 +140,13 @@ export async function create(input: FormatInput, actor: AuditActor) {
   return prisma.$transaction(async (tx) => {
     await assertUniqueMatch(tx, input);
     const row = await tx.referenceFormat.create({ data: input, include });
-    await recordAudit(tx, { ...actor, action: 'referenceFormat.created', entityType: 'ReferenceFormat', entityId: row.id, after: row });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'referenceFormat.created',
+      entityType: 'ReferenceFormat',
+      entityId: row.id,
+      after: row,
+    });
     return row;
   });
 }
@@ -139,7 +158,14 @@ export async function update(id: string, input: FormatInput, actor: AuditActor) 
     if (!before) throw new NotFoundError('Reference format not found');
     await assertUniqueMatch(tx, input, id);
     const row = await tx.referenceFormat.update({ where: { id }, data: input, include });
-    await recordAudit(tx, { ...actor, action: 'referenceFormat.updated', entityType: 'ReferenceFormat', entityId: id, before, after: row });
+    await recordAudit(tx, {
+      ...actor,
+      action: 'referenceFormat.updated',
+      entityType: 'ReferenceFormat',
+      entityId: id,
+      before,
+      after: row,
+    });
     return row;
   });
 }
@@ -153,8 +179,12 @@ export async function preview(input: {
 }) {
   const v = validateTemplate(input.template);
   if (!v.ok) return { valid: false, errors: v.errors, example: null, nextValue: null };
-  const category = input.categoryId ? await prisma.expenseCategory.findUnique({ where: { id: input.categoryId } }) : null;
-  const project = input.projectId ? await prisma.project.findUnique({ where: { id: input.projectId } }) : null;
+  const category = input.categoryId
+    ? await prisma.expenseCategory.findUnique({ where: { id: input.categoryId } })
+    : null;
+  const project = input.projectId
+    ? await prisma.project.findUnique({ where: { id: input.projectId } })
+    : null;
   const ctx: TemplateContext = {
     date: new Date(),
     requestType: input.requestType,

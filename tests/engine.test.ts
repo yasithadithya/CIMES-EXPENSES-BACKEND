@@ -48,7 +48,9 @@ describe('step snapshot and progression', () => {
 
   it('only the current level can act', async () => {
     const e = await submitted('75000');
-    await expect(expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
   });
 
   it('return → resubmit starts a new cycle from level 1', async () => {
@@ -75,14 +77,19 @@ describe('step snapshot and progression', () => {
 
   it('reject and return require a comment', async () => {
     const e = await submitted('1000');
-    await expect(expenses.approvalAction(await authFor(f.d1.id), e.id, 'reject', e.version, '  ')).rejects.toMatchObject({
+    await expect(
+      expenses.approvalAction(await authFor(f.d1.id), e.id, 'reject', e.version, '  '),
+    ).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
     });
   });
 
   it('blocks submission when no rule matches', async () => {
     await prisma.approvalRule.updateMany({ data: { isActive: false } });
-    await expect(submitted('1000')).rejects.toMatchObject({ code: 'BUSINESS_RULE', message: 'No approval rule configured' });
+    await expect(submitted('1000')).rejects.toMatchObject({
+      code: 'BUSINESS_RULE',
+      message: 'No approval rule configured',
+    });
   });
 });
 
@@ -90,7 +97,9 @@ describe('self-approval', () => {
   it('a submitter can never approve their own expense', async () => {
     const both = await makeUser([f.directorRole.id, f.staffRole.id], 'dirstaff');
     const e = await submitted('1000', both.id);
-    await expect(expenses.approvalAction(await authFor(both.id), e.id, 'approve', e.version)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      expenses.approvalAction(await authFor(both.id), e.id, 'approve', e.version),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     const pending = await expenses.pendingForApprover(await authFor(both.id));
     expect(pending.find((p) => p.id === e.id)).toBeUndefined();
   });
@@ -100,7 +109,11 @@ describe('self-approval', () => {
     const solo = await makeUser([soloRole.id], 'solo');
     await prisma.approvalRule.updateMany({ data: { isActive: false } });
     await prisma.approvalRule.create({
-      data: { name: 'Solo', minAmount: '0', levels: { create: [{ levelNo: 1, approverType: 'ROLE', roleId: soloRole.id, label: 'Solo' }] } },
+      data: {
+        name: 'Solo',
+        minAmount: '0',
+        levels: { create: [{ levelNo: 1, approverType: 'ROLE', roleId: soloRole.id, label: 'Solo' }] },
+      },
     });
     await expect(submitted('1000', solo.id)).rejects.toMatchObject({ code: 'BUSINESS_RULE' });
   });
@@ -137,7 +150,9 @@ describe('concurrency', () => {
 
   it('a stale version is rejected', async () => {
     const e = await submitted('1000');
-    await expect(expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version - 1)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(
+      expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version - 1),
+    ).rejects.toMatchObject({ code: 'CONFLICT' });
   });
 });
 
@@ -147,7 +162,9 @@ describe('reference sequence', () => {
     const items = [];
     for (let i = 0; i < N; i++) items.push(await submitted(String(1000 + i)));
     const [a1, a2] = [await authFor(f.d1.id), await authFor(f.d2.id)];
-    const approved = await Promise.all(items.map((e, i) => expenses.approvalAction(i % 2 ? a1 : a2, e.id, 'approve', e.version)));
+    const approved = await Promise.all(
+      items.map((e, i) => expenses.approvalAction(i % 2 ? a1 : a2, e.id, 'approve', e.version)),
+    );
     const refs = approved.map((e) => e.referenceNo);
     expect(new Set(refs).size).toBe(N);
     const seqs = refs.map((r) => Number(r!.split('/').pop())).sort((x, y) => x - y);
@@ -159,7 +176,12 @@ describe('reference sequence', () => {
     e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
     const cancelRole = await makeRole('Canceller', ['expense.cancel', 'expense.view.all']);
     const canceller = await makeUser([cancelRole.id], 'canceller');
-    const cancelled = await expenses.cancelApproved(await authFor(canceller.id), e.id, e.version, 'Duplicate');
+    const cancelled = await expenses.cancelApproved(
+      await authFor(canceller.id),
+      e.id,
+      e.version,
+      'Duplicate',
+    );
     expect(cancelled.referenceNo).toBe(e.referenceNo);
     let next = await submitted('2000');
     next = await expenses.approvalAction(await authFor(f.d1.id), next.id, 'approve', next.version);

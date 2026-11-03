@@ -19,16 +19,29 @@ export async function eligibleApproverIds(db: Db, step: StepTarget, submitterId:
   return matchingApprovers(db, step, { id: { not: submitterId } });
 }
 
-async function matchingApprovers(db: Db, step: StepTarget, idFilter: { id: { not: string } } | { id: string }): Promise<string[]> {
+async function matchingApprovers(
+  db: Db,
+  step: StepTarget,
+  idFilter: { id: { not: string } } | { id: string },
+): Promise<string[]> {
   const target =
     step.approverType === 'USER'
       ? { id: step.userId ?? undefined }
       : { roles: { some: { roleId: step.roleId ?? undefined, role: { isActive: true } } } };
-  if ((step.approverType === 'USER' && !step.userId) || (step.approverType === 'ROLE' && !step.roleId)) return [];
+  if ((step.approverType === 'USER' && !step.userId) || (step.approverType === 'ROLE' && !step.roleId))
+    return [];
   const users = await db.user.findMany({
     where: {
       isActive: true,
-      AND: [idFilter, target, { roles: { some: { role: { isActive: true, permissions: { some: { permissionKey: 'expense.approve' } } } } } }],
+      AND: [
+        idFilter,
+        target,
+        {
+          roles: {
+            some: { role: { isActive: true, permissions: { some: { permissionKey: 'expense.approve' } } } },
+          },
+        },
+      ],
     },
     select: { id: true },
   });
@@ -40,7 +53,12 @@ async function submitterMatchesLevel(db: Db, step: StepTarget, userId: string): 
   return (await matchingApprovers(db, step, { id: userId })).length > 0;
 }
 
-export async function isEligible(db: Db, step: StepTarget, submitterId: string, userId: string): Promise<boolean> {
+export async function isEligible(
+  db: Db,
+  step: StepTarget,
+  submitterId: string,
+  userId: string,
+): Promise<boolean> {
   if (userId === submitterId) return false;
   return (await eligibleApproverIds(db, step, submitterId)).includes(userId);
 }
@@ -53,15 +71,22 @@ export async function isEligible(db: Db, step: StepTarget, submitterId: string, 
  * user's account) are recorded as approved by the submitter, so the request goes straight to the next
  * level (the Director). At least one level must remain for someone else.
  */
-export async function snapshotSteps(tx: Tx, expense: Expense): Promise<{ ruleId: string; cycle: number; startLevel: number }> {
+export async function snapshotSteps(
+  tx: Tx,
+  expense: Expense,
+): Promise<{ ruleId: string; cycle: number; startLevel: number }> {
   const category = await tx.expenseCategory.findUniqueOrThrow({ where: { id: expense.categoryId } });
-  const rules = await tx.approvalRule.findMany({ where: { isActive: true }, include: { levels: { orderBy: { levelNo: 'asc' } } } });
+  const rules = await tx.approvalRule.findMany({
+    where: { isActive: true },
+    include: { levels: { orderBy: { levelNo: 'asc' } } },
+  });
   const rule = resolveRule(rules, {
     requestType: expense.requestType,
     scope: expense.scope,
     categoryId: expense.categoryId,
     categoryParentId: category.parentId,
-    amount: expense.amount,
+    // Bands are in LKR; USD requests use their LKR value.
+    amount: expense.amountLkr,
   });
   if (!rule) throw new BusinessRuleError('No approval rule configured');
   if (rule.levels.length === 0) throw new BusinessRuleError(`Approval rule "${rule.name}" has no levels`);
@@ -97,7 +122,12 @@ export async function snapshotSteps(tx: Tx, expense: Expense): Promise<{ ruleId:
       roleId: l.roleId,
       userId: l.userId,
       ...(autoLevels.has(l.levelNo)
-        ? { status: 'APPROVED' as const, actedById: expense.submittedById, actedAt: now, comment: 'Raised at this level' }
+        ? {
+            status: 'APPROVED' as const,
+            actedById: expense.submittedById,
+            actedAt: now,
+            comment: 'Raised at this level',
+          }
         : {}),
     })),
   });
@@ -129,18 +159,28 @@ export async function act(tx: Tx, input: ActInput): Promise<ActResult> {
   const expense = await tx.expense.findUnique({ where: { id: input.expenseId } });
   if (!expense) throw new NotFoundError('Expense not found');
   if (expense.version !== input.version) {
-    throw new ConflictError('This expense was changed by someone else. Refresh and try again.', { currentVersion: expense.version });
+    throw new ConflictError('This expense was changed by someone else. Refresh and try again.', {
+      currentVersion: expense.version,
+    });
   }
   if (expense.status !== 'PENDING_APPROVAL' || expense.currentLevel === null) {
     throw new BusinessRuleError('This expense is not awaiting approval');
   }
   if (!input.hasApprovePermission) throw new ForbiddenError('You are not allowed to approve expenses');
-  if (expense.submittedById === input.actor.actorId) throw new ForbiddenError('You cannot approve your own expense');
+  if (expense.submittedById === input.actor.actorId)
+    throw new ForbiddenError('You cannot approve your own expense');
 
   const step = await tx.expenseApprovalStep.findUnique({
-    where: { expenseId_cycle_levelNo: { expenseId: expense.id, cycle: expense.currentCycle, levelNo: expense.currentLevel } },
+    where: {
+      expenseId_cycle_levelNo: {
+        expenseId: expense.id,
+        cycle: expense.currentCycle,
+        levelNo: expense.currentLevel,
+      },
+    },
   });
-  if (!step || step.status !== 'PENDING') throw new BusinessRuleError('This expense is not awaiting approval');
+  if (!step || step.status !== 'PENDING')
+    throw new BusinessRuleError('This expense is not awaiting approval');
   if (!(await isEligible(tx, step, expense.submittedById, input.actor.actorId))) {
     throw new ForbiddenError(`You are not an approver for the current level (${step.label})`);
   }
@@ -158,7 +198,8 @@ export async function act(tx: Tx, input: ActInput): Promise<ActResult> {
     where: { id: expense.id, version: input.version, status: 'PENDING_APPROVAL' },
     data: { version: { increment: 1 } },
   });
-  if (bumped.count !== 1) throw new ConflictError('This expense was changed by someone else. Refresh and try again.');
+  if (bumped.count !== 1)
+    throw new ConflictError('This expense was changed by someone else. Refresh and try again.');
 
   await tx.expenseApprovalStep.update({
     where: { id: step.id },
@@ -173,7 +214,10 @@ export async function act(tx: Tx, input: ActInput): Promise<ActResult> {
   let referenceNo: string | null = null;
   let updated: Expense;
   if (input.action === 'approve' && nextLevel) {
-    updated = await tx.expense.update({ where: { id: expense.id }, data: { currentLevel: nextLevel.levelNo } });
+    updated = await tx.expense.update({
+      where: { id: expense.id },
+      data: { currentLevel: nextLevel.levelNo },
+    });
   } else if (finalApproval) {
     const ref = await generateReference(tx, expense, now);
     referenceNo = ref.referenceNo;
@@ -203,14 +247,26 @@ export async function act(tx: Tx, input: ActInput): Promise<ActResult> {
   }
 
   const action =
-    input.action === 'approve' ? (finalApproval ? 'expense.approved' : 'expense.stepApproved') : input.action === 'reject' ? 'expense.rejected' : 'expense.returned';
+    input.action === 'approve'
+      ? finalApproval
+        ? 'expense.approved'
+        : 'expense.stepApproved'
+      : input.action === 'reject'
+        ? 'expense.rejected'
+        : 'expense.returned';
   await recordAudit(tx, {
     ...input.actor,
     action,
     entityType: 'Expense',
     entityId: expense.id,
     before: { status: expense.status, currentLevel: expense.currentLevel },
-    after: { status: updated.status, currentLevel: updated.currentLevel, levelNo: step.levelNo, label: step.label, ...(referenceNo ? { referenceNo } : {}) },
+    after: {
+      status: updated.status,
+      currentLevel: updated.currentLevel,
+      levelNo: step.levelNo,
+      label: step.label,
+      ...(referenceNo ? { referenceNo } : {}),
+    },
     comment,
   });
 

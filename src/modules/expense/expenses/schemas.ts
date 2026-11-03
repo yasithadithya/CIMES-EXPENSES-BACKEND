@@ -1,8 +1,17 @@
 import { z } from 'zod';
 import { dateOnly, moneyInput, paginationQuery, sortQuery } from '../../../core/http';
 import { fileSchema } from '../../files';
+import { currencySchema, rateInput } from '../currency';
 
-export const expenseStatus = z.enum(['DRAFT', 'PENDING_APPROVAL', 'RETURNED', 'APPROVED', 'PAID', 'REJECTED', 'CANCELLED']);
+export const expenseStatus = z.enum([
+  'DRAFT',
+  'PENDING_APPROVAL',
+  'RETURNED',
+  'APPROVED',
+  'PAID',
+  'REJECTED',
+  'CANCELLED',
+]);
 export const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']);
 export const paymentSource = z.enum(['USER_ACCOUNT', 'MAIN_ACCOUNT']);
 export const adjustmentDirection = z.enum(['DEBIT', 'CREDIT']);
@@ -13,6 +22,8 @@ export const expenseScope = z.enum(['PROJECT', 'GENERAL']);
  * - EXPENSE: paymentSource, scope/project, category, payee required. USER_ACCOUNT uses the caller's office account.
  * - TOP_UP: bankAccountId = office account to top up (defaults to the caller's own). Category is assigned automatically.
  * - ADJUSTMENT: bankAccountId (defaults to the caller's own), adjustmentDirection, category, proof attachment.
+ * Currency: EXPENSE may be LKR or USD; TOP_UP is always LKR; ADJUSTMENT is in the adjusted account's currency.
+ * exchangeRate (LKR per 1 USD) is required whenever the currency is not LKR.
  */
 export const expenseInput = z.object({
   requestType: requestType.default('EXPENSE'),
@@ -24,6 +35,8 @@ export const expenseInput = z.object({
   categoryId: z.string().uuid().nullable().optional(),
   expenseDate: dateOnly,
   amount: moneyInput,
+  currency: currencySchema.default('LKR'),
+  exchangeRate: rateInput.nullable().optional(),
   description: z.string().trim().min(3, 'Add a description').max(2000),
   payeeName: z.string().trim().max(200).nullable().optional(),
   payeeDetails: z.string().trim().max(500).nullable().optional(),
@@ -70,11 +83,20 @@ const listFilters = {
   categoryId: z.string().uuid().optional(),
   from: dateOnly.optional(),
   to: dateOnly.optional(),
-  minAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
-  maxAmount: z.string().regex(/^\d+(\.\d{1,2})?$/).optional(),
+  minAmount: z
+    .string()
+    .regex(/^\d+(\.\d{1,2})?$/)
+    .optional(),
+  maxAmount: z
+    .string()
+    .regex(/^\d+(\.\d{1,2})?$/)
+    .optional(),
   /** Reference number, payee or description search. */
   q: z.string().trim().max(100).optional(),
-  sort: sortQuery(['createdAt', 'expenseDate', 'amount', 'submittedAt', 'approvedAt', 'referenceNo'] as const, 'createdAt:desc'),
+  sort: sortQuery(
+    ['createdAt', 'expenseDate', 'amount', 'submittedAt', 'approvedAt', 'referenceNo'] as const,
+    'createdAt:desc',
+  ),
 };
 
 export const listMineQuery = z.object(listFilters);
@@ -102,6 +124,7 @@ const accountRef = z.object({
   name: z.string(),
   bankName: z.string(),
   accountNumber: z.string(),
+  currency: z.string(),
 });
 
 export const expenseSummarySchema = z.object({
@@ -112,10 +135,19 @@ export const expenseSummarySchema = z.object({
   adjustmentDirection: adjustmentDirection.nullable(),
   scope: expenseScope,
   project: z.object({ id: z.string().uuid(), code: z.string(), name: z.string() }).nullable(),
-  category: z.object({ id: z.string().uuid(), code: z.string(), name: z.string(), parentName: z.string().nullable() }),
+  category: z.object({
+    id: z.string().uuid(),
+    code: z.string(),
+    name: z.string(),
+    parentName: z.string().nullable(),
+  }),
   expenseDate: z.string(),
   amount: z.string(),
   currency: z.string(),
+  /** LKR per 1 USD (null for LKR requests). */
+  exchangeRate: z.string().nullable(),
+  /** The amount in LKR (approval bands and reports use this). */
+  amountLkr: z.string(),
   description: z.string(),
   payeeName: z.string(),
   status: expenseStatus,
@@ -137,7 +169,11 @@ export const paymentSchema = z.object({
   bankName: z.string(),
   accountRef: z.string().nullable(),
   slipOrTxnNo: z.string(),
+  /** What left the account, in the account's currency. */
   amount: z.string(),
+  currency: z.string(),
+  exchangeRate: z.string().nullable(),
+  amountLkr: z.string(),
   slipFileId: z.string().uuid().nullable(),
   bankAccount: accountRef.nullable(),
   recordedBy: userRef,

@@ -28,7 +28,8 @@ export function registerExpenseModule(): void {
   });
   registerFileOwner(PAYMENT_OWNER, {
     kinds: ['PAYMENT_SLIP'],
-    canUpload: (auth) => auth.permissions.has('expense.payment.record') || auth.permissions.has('expense.create'),
+    canUpload: (auth) =>
+      auth.permissions.has('expense.payment.record') || auth.permissions.has('expense.create'),
     canView: async (auth, ownerId) => {
       const p = await prisma.payment.findUnique({ where: { id: ownerId }, include: { expense: true } });
       return !!p && canViewExpense(auth, p.expense);
