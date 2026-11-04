@@ -1,8 +1,7 @@
 import type { Request, Response } from 'express';
-import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { isProd } from '../../config/env';
-import { createModuleRouter, ok } from '../../core/http';
+import { createModuleRouter, ok, rateLimiter } from '../../core/http';
 import { actorFrom } from '../audit';
 import {
   changePasswordBody,
@@ -17,21 +16,18 @@ import * as auth from './service';
 export const REFRESH_COOKIE = 'cimes_rt';
 const COOKIE_PATH = '/api/v1/auth';
 
-function limiter(windowMinutes: number, limit: number) {
-  return rateLimit({
+function limiter(name: string, windowMinutes: number, limit: number) {
+  return rateLimiter({
+    name,
     windowMs: windowMinutes * 60_000,
     limit,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    handler: (_req, res) => {
-      res.status(429).json({ error: { code: 'TOO_MANY_REQUESTS', message: 'Too many attempts. Please try again later.' } });
-    },
+    message: 'Too many attempts. Please try again later.',
   });
 }
 
-const loginLimiter = limiter(15, 20);
-const forgotLimiter = limiter(15, 5);
-const refreshLimiter = limiter(1, 30);
+const loginLimiter = limiter('auth.login', 15, 20);
+const forgotLimiter = limiter('auth.forgot-reset', 15, 5);
+const refreshLimiter = limiter('auth.refresh', 1, 30);
 
 function client(req: Request): auth.ClientInfo {
   return { ip: req.ip, userAgent: req.get('user-agent') ?? undefined };

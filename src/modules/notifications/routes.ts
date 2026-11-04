@@ -1,16 +1,12 @@
-import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { createModuleRouter, idParams, ok, paginated, paginationQuery, queryBoolean } from '../../core/http';
+import { createModuleRouter, idParams, ok, paginated, paginationQuery, queryBoolean, rateLimiter } from '../../core/http';
 import * as n from './service';
 
-const testLimiter = rateLimit({
+const testLimiter = rateLimiter({
+  name: 'notifications.test',
   windowMs: 60_000,
   limit: 5,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  handler: (_req, res) => {
-    res.status(429).json({ error: { code: 'TOO_MANY_REQUESTS', message: 'Too many test notifications. Please wait a minute.' } });
-  },
+  message: 'Too many test notifications. Please wait a minute.',
 });
 
 const m = createModuleRouter('/notifications', 'Notifications');
