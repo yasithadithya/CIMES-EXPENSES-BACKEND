@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type { AuthContext } from '../src/core/auth';
+import * as expenses from '../src/modules/expense/expenses/service';
 import { prisma } from '../src/core/db';
 import type { PermissionKey } from '../src/core/permissions';
 import { syncPermissions } from '../src/core/permissions';
@@ -111,6 +113,35 @@ export async function standardFixture() {
   return { staffRole, directorRole, financeRole, staff, d1, d2, fin, category };
 }
 
+/** A finished-uploading, unattached expense file owned by `uploaderId`. */
+export async function makeReceipt(uploaderId: string, kind: 'RECEIPT' | 'PRODUCT_PHOTO' = 'RECEIPT') {
+  return prisma.file.create({
+    data: {
+      key: `test/${randomUUID()}.pdf`,
+      originalName: kind === 'RECEIPT' ? 'receipt.pdf' : 'photo.jpg',
+      mimeType: kind === 'RECEIPT' ? 'application/pdf' : 'image/jpeg',
+      size: 1,
+      kind,
+      ownerType: 'EXPENSE',
+      uploadedById: uploaderId,
+      status: 'READY',
+    },
+  });
+}
+
+/**
+ * `expenses.create`, but an EXPENSE sent with no files gets a receipt attached first,
+ * since submitting an expense requires one. Other request types pass through unchanged.
+ */
+export async function createExpense(
+  auth: AuthContext,
+  input: Parameters<typeof expenses.create>[1],
+): ReturnType<typeof expenses.create> {
+  if (input.requestType === 'EXPENSE' && input.fileIds.length === 0)
+    input = { ...input, fileIds: [(await makeReceipt(auth.user.id)).id] };
+  return expenses.create(auth, input);
+}
+
 export function expenseInput(categoryId: string, amount: string) {
   return {
     requestType: 'EXPENSE' as const,
@@ -125,6 +156,6 @@ export function expenseInput(categoryId: string, amount: string) {
     description: 'Test expense',
     payeeName: 'Payee',
     payeeDetails: null,
-    fileIds: [],
+    fileIds: [] as string[],
   };
 }

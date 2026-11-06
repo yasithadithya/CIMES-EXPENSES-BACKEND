@@ -11,7 +11,7 @@ import {
   paidRegister,
   unpaid,
 } from '../src/modules/expense/reports/service';
-import { authFor, expenseInput, makeRole, makeUser, prisma, standardFixture } from './helpers';
+import { authFor, createExpense, expenseInput, makeRole, makeUser, prisma, standardFixture } from './helpers';
 
 type Base = Awaited<ReturnType<typeof standardFixture>>;
 let f: Base & {
@@ -108,10 +108,10 @@ async function proofFile(uploaderId: string) {
 describe('office-account expenses', () => {
   it('blocks an expense above the available balance, even as a draft', async () => {
     const auth = await authFor(f.staff.id);
-    await expect(expenses.create(auth, { ...own('10000.01'), submit: false })).rejects.toMatchObject({
+    await expect(createExpense(auth, { ...own('10000.01'), submit: false })).rejects.toMatchObject({
       code: 'BUSINESS_RULE',
     });
-    await expect(expenses.create(auth, { ...own('10000.01'), submit: true })).rejects.toMatchObject({
+    await expect(createExpense(auth, { ...own('10000.01'), submit: true })).rejects.toMatchObject({
       code: 'BUSINESS_RULE',
     });
     expect(await prisma.expense.count()).toBe(0);
@@ -119,18 +119,18 @@ describe('office-account expenses', () => {
 
   it('counts pending expenses against the available balance', async () => {
     const auth = await authFor(f.staff.id);
-    const first = await expenses.create(auth, { ...own('6000'), submit: true });
+    const first = await createExpense(auth, { ...own('6000'), submit: true });
     expect(first.bankAccount?.id).toBe(f.office.id);
     expect(await totals()).toMatchObject({ balance: '10000.00', committed: '6000.00', available: '4000.00' });
-    await expect(expenses.create(auth, { ...own('4500'), submit: true })).rejects.toMatchObject({
+    await expect(createExpense(auth, { ...own('4500'), submit: true })).rejects.toMatchObject({
       code: 'BUSINESS_RULE',
     });
-    await expenses.create(auth, { ...own('4000'), submit: true });
+    await createExpense(auth, { ...own('4000'), submit: true });
   });
 
   it('is paid by the submitter, stays out of the Finance queue and reduces the balance when paid', async () => {
     const auth = await authFor(f.staff.id);
-    let e = await expenses.create(auth, { ...own('2500'), submit: true });
+    let e = await createExpense(auth, { ...own('2500'), submit: true });
     e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
     expect(e.status).toBe('APPROVED');
     expect(e.can.pay).toBe(false); // the director cannot pay it
@@ -153,7 +153,7 @@ describe('office-account expenses', () => {
   it('a user without an office account cannot choose it', async () => {
     const other = await makeUser([f.staffRole.id], 'noacct');
     await expect(
-      expenses.create(await authFor(other.id), { ...own('10'), submit: false }),
+      createExpense(await authFor(other.id), { ...own('10'), submit: false }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
   });
 });
@@ -173,7 +173,7 @@ describe('top-ups', () => {
 
   it('raised by Finance goes straight to the Director, then Finance transfers it', async () => {
     const fin = await authFor(f.fin.id);
-    let e = await expenses.create(fin, topUp('5000', f.office.id));
+    let e = await createExpense(fin, topUp('5000', f.office.id));
     expect(e.currentLevel).toBe(2);
     expect(e.steps.map((s) => [s.levelNo, s.status])).toEqual([
       [1, 'APPROVED'],
@@ -204,7 +204,7 @@ describe('top-ups', () => {
   });
 
   it('raised by the user starts at the Finance level', async () => {
-    const e = await expenses.create(await authFor(f.staff.id), topUp('3000'));
+    const e = await createExpense(await authFor(f.staff.id), topUp('3000'));
     expect(e.currentLevel).toBe(1);
     expect(e.bankAccount?.id).toBe(f.office.id);
   });
@@ -212,14 +212,14 @@ describe('top-ups', () => {
   it('a user cannot top up somebody else’s account', async () => {
     const otherRole = await makeRole('Other', ['expense.create']);
     const other = await makeUser([otherRole.id], 'other');
-    await expect(expenses.create(await authFor(other.id), topUp('100', f.office.id))).rejects.toMatchObject({
+    await expect(createExpense(await authFor(other.id), topUp('100', f.office.id))).rejects.toMatchObject({
       code: 'FORBIDDEN',
     });
   });
 
   it('top-ups are not counted as company spend', async () => {
     const fin = await authFor(f.fin.id);
-    const e = await expenses.create(fin, topUp('5000', f.office.id));
+    const e = await createExpense(fin, topUp('5000', f.office.id));
     await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
     const report = await byCategory({ dateBasis: 'expenseDate' });
     expect(report).toEqual([]);
@@ -228,7 +228,7 @@ describe('top-ups', () => {
   it('paid top-ups move money from the company account to the office account', async () => {
     await prisma.bankAccount.update({ where: { id: f.company.id }, data: { openingBalance: '100000' } });
     const fin = await authFor(f.fin.id);
-    let e = await expenses.create(fin, topUp('5000', f.office.id));
+    let e = await createExpense(fin, topUp('5000', f.office.id));
     e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
     // Approved but not yet paid: nothing has left the account.
     expect((await accountBalances({ dateBasis: 'paidAt', accountType: 'COMPANY' })).totals.moneyOut).toBe(
@@ -244,7 +244,7 @@ describe('top-ups', () => {
 
     // An office-account expense is not company-account money.
     const staff = await authFor(f.staff.id);
-    let own1 = await expenses.create(staff, { ...own('700'), submit: true });
+    let own1 = await createExpense(staff, { ...own('700'), submit: true });
     own1 = await expenses.approvalAction(await authFor(f.d1.id), own1.id, 'approve', own1.version);
     await recordPayment(staff, own1.id, {
       version: own1.version,
@@ -254,7 +254,7 @@ describe('top-ups', () => {
     });
 
     // A company-account expense paid by Finance.
-    let main = await expenses.create(staff, {
+    let main = await createExpense(staff, {
       ...expenseInput(f.category.id, '1200'),
       paymentSource: 'MAIN_ACCOUNT' as const,
       submit: true,
@@ -325,13 +325,13 @@ describe('adjustments', () => {
 
   it('need proof before submitting', async () => {
     await expect(
-      expenses.create(await authFor(f.staff.id), adjustment('DEBIT', f.bankCharges.id, [])),
+      createExpense(await authFor(f.staff.id), adjustment('DEBIT', f.bankCharges.id, [])),
     ).rejects.toMatchObject({ code: 'BUSINESS_RULE' });
   });
 
   it('are posted to the account when the Director approves (debit and credit)', async () => {
     const staff = await authFor(f.staff.id);
-    let charge = await expenses.create(
+    let charge = await createExpense(
       staff,
       adjustment('DEBIT', f.bankCharges.id, [(await proofFile(f.staff.id)).id]),
     );
@@ -340,7 +340,7 @@ describe('adjustments', () => {
     expect(charge.status).toBe('PAID');
     expect(charge.can.pay).toBe(false);
 
-    const credit = await expenses.create(
+    const credit = await createExpense(
       staff,
       adjustment('CREDIT', f.interest.id, [(await proofFile(f.staff.id)).id]),
     );
@@ -370,13 +370,13 @@ describe('adjustments', () => {
 
   it('only Finance may adjust a company account; bank charges count as spend', async () => {
     await expect(
-      expenses.create(
+      createExpense(
         await authFor(f.staff.id),
         adjustment('DEBIT', f.bankCharges.id, [(await proofFile(f.staff.id)).id], f.company.id),
       ),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     const fin = await authFor(f.fin.id);
-    let e = await expenses.create(
+    let e = await createExpense(
       fin,
       adjustment('DEBIT', f.bankCharges.id, [(await proofFile(f.fin.id)).id], f.company.id),
     );
@@ -433,7 +433,7 @@ describe('USD company accounts and conversion rates', () => {
       openingDate: '2026-10-01',
       currency: 'LKR' as const,
     };
-    await expenses.create(await authFor(f.staff.id), { ...own('10'), submit: false });
+    await createExpense(await authFor(f.staff.id), { ...own('10'), submit: false });
     await expect(
       accounts.update(
         f.company.id,
@@ -449,12 +449,12 @@ describe('USD company accounts and conversion rates', () => {
   it('a USD expense needs a rate; approval bands and the office balance use its LKR value', async () => {
     const staff = await authFor(f.staff.id);
     await expect(
-      expenses.create(staff, { ...usd('20', null), paymentSource: 'USER_ACCOUNT' as const, submit: false }),
+      createExpense(staff, { ...usd('20', null), paymentSource: 'USER_ACCOUNT' as const, submit: false }),
     ).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
     });
     // USD 20 × 300 = LKR 6,000 from a LKR 10,000 office account.
-    let e = await expenses.create(staff, {
+    let e = await createExpense(staff, {
       ...usd('20', '300'),
       paymentSource: 'USER_ACCOUNT' as const,
       submit: true,
@@ -468,7 +468,7 @@ describe('USD company accounts and conversion rates', () => {
     expect(await totals()).toMatchObject({ committed: '6000.00', available: '4000.00' });
     // USD 20 at 300 = 6,000 more than the 4,000 left.
     await expect(
-      expenses.create(staff, { ...usd('20', '300'), paymentSource: 'USER_ACCOUNT' as const, submit: false }),
+      createExpense(staff, { ...usd('20', '300'), paymentSource: 'USER_ACCOUNT' as const, submit: false }),
     ).rejects.toMatchObject({
       code: 'BUSINESS_RULE',
     });
@@ -493,14 +493,14 @@ describe('USD company accounts and conversion rates', () => {
     expect(await totals()).toMatchObject({ balance: '3900.00' });
 
     // USD 200 × 300 = LKR 60,000 → the "High" band (Finance, then Director), not the USD figure.
-    const big = await expenses.create(staff, { ...usd('200', '300'), submit: true });
+    const big = await createExpense(staff, { ...usd('200', '300'), submit: true });
     expect(big.steps.map((s) => s.label)).toEqual(['Finance', 'Director']);
   });
 
   it('an LKR top-up paid from a USD account needs a rate; each account moves in its own currency', async () => {
     const dollars = await usdAccount('1000');
     const fin = await authFor(f.fin.id);
-    let e = await expenses.create(fin, {
+    let e = await createExpense(fin, {
       requestType: 'TOP_UP',
       bankAccountId: f.office.id,
       scope: 'GENERAL',
@@ -565,7 +565,7 @@ describe('USD company accounts and conversion rates', () => {
     const dollars = await usdAccount('1000');
     const staff = await authFor(f.staff.id);
     const fin = await authFor(f.fin.id);
-    let e = await expenses.create(staff, { ...usd('50', '300'), submit: true });
+    let e = await createExpense(staff, { ...usd('50', '300'), submit: true });
     e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
     await recordPayment(fin, e.id, {
       version: e.version,
@@ -600,9 +600,9 @@ describe('USD company accounts and conversion rates', () => {
       submit: true,
     };
     await expect(
-      expenses.create(fin, { ...base, currency: 'LKR', fileIds: await proof() }),
+      createExpense(fin, { ...base, currency: 'LKR', fileIds: await proof() }),
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
-    const e = await expenses.create(fin, {
+    const e = await createExpense(fin, {
       ...base,
       currency: 'USD',
       exchangeRate: '300',
