@@ -134,7 +134,23 @@ export async function login(identifier: string, password: string, client: Client
   };
 }
 
-/** Rotates the refresh token. Presenting an already-revoked token revokes the whole family (reuse detection). */
+/**
+ * A token that was rotated this recently is still accepted. Two windows refreshing at once, or a
+ * response lost when the app is closed or the network drops, re-send the previous cookie; without
+ * this the whole session was revoked as "reuse" and the user was logged out.
+ */
+const ROTATION_GRACE_MS = 2 * 60_000;
+
+/** True while the session (token family) still has a live token, i.e. it was not logged out or revoked. */
+async function familyIsActive(familyId: string, now: Date): Promise<boolean> {
+  const live = await prisma.refreshToken.count({ where: { familyId, revokedAt: null, expiresAt: { gt: now } } });
+  return live > 0;
+}
+
+/**
+ * Rotates the refresh token. Presenting an already-revoked token revokes the whole family (reuse detection),
+ * except within ROTATION_GRACE_MS of a normal rotation.
+ */
 export async function refresh(presented: string | undefined, client: ClientInfo): Promise<SessionResult> {
   if (!presented) throw new UnauthenticatedError('No refresh token');
   const tokenHash = hashToken(presented);
@@ -142,7 +158,15 @@ export async function refresh(presented: string | undefined, client: ClientInfo)
   if (!existing) throw new UnauthenticatedError('Invalid refresh token');
 
   const now = new Date();
-  if (existing.revokedAt) {
+  const inGrace =
+    !!existing.revokedAt &&
+    !!existing.replacedById &&
+    now.getTime() - existing.revokedAt.getTime() <= ROTATION_GRACE_MS &&
+    (await familyIsActive(existing.familyId, now));
+  if (inGrace) {
+    logger.info({ userId: existing.userId, familyId: existing.familyId }, 'Recently rotated refresh token re-sent; accepted within grace period');
+  }
+  if (existing.revokedAt && !inGrace) {
     await revokeFamily(existing.familyId);
     await recordAudit(prisma, {
       actorId: existing.userId,
@@ -166,12 +190,12 @@ export async function refresh(presented: string | undefined, client: ClientInfo)
 
   const next = await prisma.$transaction(async (tx) => {
     const rt = await issueRefreshToken(tx, user.id, existing.familyId, client);
-    // Conditional revoke guards against two concurrent refreshes with the same token.
-    const res = await tx.refreshToken.updateMany({
+    // Conditional revoke: if a concurrent request rotated this token a moment ago, nothing is updated.
+    // That is the same harmless case as the grace period, so this request still gets its own new token.
+    await tx.refreshToken.updateMany({
       where: { id: existing.id, revokedAt: null },
       data: { revokedAt: now, replacedById: rt.id },
     });
-    if (res.count !== 1) throw new UnauthenticatedError('Refresh token already used');
     return rt;
   });
 
@@ -193,7 +217,8 @@ export async function logout(presented: string | undefined, actor: AuditActor): 
   if (!presented) return;
   const row = await prisma.refreshToken.findUnique({ where: { tokenHash: hashToken(presented) } });
   if (!row) return;
-  await prisma.refreshToken.updateMany({ where: { id: row.id, revokedAt: null }, data: { revokedAt: new Date() } });
+  // Revoke the whole session: the grace period can leave more than one live token in a family.
+  await revokeFamily(row.familyId);
   await recordAudit(prisma, { ...actor, actorId: actor.actorId ?? row.userId, action: 'auth.logout', entityType: 'User', entityId: row.userId });
 }
 
