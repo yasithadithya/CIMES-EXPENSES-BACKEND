@@ -1,7 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { registerModules } from '../src/bootstrap';
 import * as expenses from '../src/modules/expense/expenses/service';
-import { authFor, expenseInput, makeRole, makeUser, prisma, standardFixture } from './helpers';
+import { authFor, createExpense, expenseInput, makeReceipt, makeRole, makeUser, prisma, standardFixture } from './helpers';
 
 type Fixture = Awaited<ReturnType<typeof standardFixture>>;
 let f: Fixture;
@@ -13,8 +13,44 @@ beforeEach(async () => {
 
 async function submitted(amount: string, submitterId = f.staff.id) {
   const auth = await authFor(submitterId);
-  return expenses.create(auth, { ...expenseInput(f.category.id, amount), submit: true });
+  return createExpense(auth, { ...expenseInput(f.category.id, amount), submit: true });
 }
+
+describe('receipts', () => {
+  it('requires a receipt or slip to submit an expense, but not to save a draft', async () => {
+    const auth = await authFor(f.staff.id);
+    const input = expenseInput(f.category.id, '1000');
+    await expect(expenses.create(auth, { ...input, submit: true })).rejects.toMatchObject({
+      code: 'BUSINESS_RULE',
+    });
+    expect(await prisma.expense.count()).toBe(0);
+
+    const draft = await expenses.create(auth, { ...input, submit: false });
+    expect(draft.status).toBe('DRAFT');
+    await expect(expenses.submit(auth, draft.id, draft.version)).rejects.toMatchObject({
+      code: 'BUSINESS_RULE',
+    });
+  });
+
+  it('a part photo alone does not count as a receipt', async () => {
+    const auth = await authFor(f.staff.id);
+    const photo = await makeReceipt(f.staff.id, 'PRODUCT_PHOTO');
+    await expect(
+      expenses.create(auth, { ...expenseInput(f.category.id, '1000'), fileIds: [photo.id], submit: true }),
+    ).rejects.toMatchObject({ code: 'BUSINESS_RULE' });
+  });
+
+  it('submits once a receipt is attached', async () => {
+    const auth = await authFor(f.staff.id);
+    const receipt = await makeReceipt(f.staff.id);
+    const e = await expenses.create(auth, {
+      ...expenseInput(f.category.id, '1000'),
+      fileIds: [receipt.id],
+      submit: true,
+    });
+    expect(e.status).toBe('PENDING_APPROVAL');
+  });
+});
 
 describe('step snapshot and progression', () => {
   it('snapshots the matching rule levels on submit', async () => {

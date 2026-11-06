@@ -364,6 +364,14 @@ async function submitInTx(tx: Tx, auth: AuthContext, e: Expense): Promise<Expens
         'Attach proof (bank statement or bank advice) before submitting the adjustment',
       );
   }
+  if (e.requestType === 'EXPENSE') {
+    // Anything except a part photo counts as a receipt/slip (same rule as the form).
+    const receipts = await tx.file.count({
+      where: { ownerType: EXPENSE_OWNER, ownerId: e.id, status: 'READY', kind: { not: 'PRODUCT_PHOTO' } },
+    });
+    if (receipts === 0)
+      throw new BusinessRuleError('Attach at least one receipt or slip before submitting the expense');
+  }
   const { ruleId, cycle, startLevel } = await snapshotSteps(tx, e);
   const updated = await bumpVersion(tx, e, {
     status: 'PENDING_APPROVAL',
