@@ -7,6 +7,7 @@ import { pinoHttp } from 'pino-http';
 import { env } from './config/env';
 import { errorHandler, notFoundHandler, type ModuleRouter } from './core/http';
 import { logger } from './core/logger';
+import { trackActivity } from './core/system/keep-alive';
 import { systemRoutes } from './core/system/routes';
 import { auditRoutes } from './modules/audit';
 import { authRoutes } from './modules/auth';
@@ -54,6 +55,7 @@ export function createApp(): Express {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', env.TRUST_PROXY);
+  app.use(trackActivity);
 
   app.use(
     pinoHttp({
