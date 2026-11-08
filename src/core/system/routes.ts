@@ -25,6 +25,17 @@ m.route({
 
 m.route({
   method: 'get',
+  path: '/health/live',
+  summary: 'Liveness check (no database). Safe for uptime pingers and platform health checks.',
+  access: 'public',
+  response: z.object({ status: z.literal('ok'), time: z.string() }),
+  handler: async ({ res }) => {
+    res.json({ data: { status: 'ok' as const, time: new Date().toISOString() } });
+  },
+});
+
+m.route({
+  method: 'get',
   path: '/openapi.json',
   summary: 'OpenAPI document',
   access: 'public',

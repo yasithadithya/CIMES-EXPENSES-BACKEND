@@ -64,7 +64,7 @@ export function createApp(): Express {
         res.setHeader('x-request-id', id);
         return id;
       },
-      autoLogging: { ignore: (req) => req.url === '/api/v1/health' },
+      autoLogging: { ignore: (req) => req.url === '/api/v1/health' || req.url === '/api/v1/health/live' },
       customLogLevel: (_req, res, err) => (err || res.statusCode >= 500 ? 'error' : res.statusCode >= 400 ? 'warn' : 'info'),
       serializers: {
         req: (req: { id: unknown; method: unknown; url: unknown }) => ({ id: req.id, method: req.method, url: req.url }),
@@ -80,6 +80,11 @@ export function createApp(): Express {
   for (const m of moduleRouters) {
     app.use(`/api/v1${m.basePath}`, m.router);
   }
+
+  // Render probes GET/HEAD / on deploy; answer 200 instead of logging a 404 warning.
+  app.get('/', (_req, res) => {
+    res.json({ data: { name: 'CIMES API', status: 'ok' } });
+  });
 
   app.use(notFoundHandler);
   app.use(errorHandler);
