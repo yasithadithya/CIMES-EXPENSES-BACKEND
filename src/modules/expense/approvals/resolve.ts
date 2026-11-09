@@ -9,7 +9,7 @@ import { Prisma } from '@prisma/client';
 
 export interface RuleLike {
   id: string;
-  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'ANY';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | 'ANY';
   scope: 'PROJECT' | 'GENERAL' | 'ANY';
   categoryId: string | null;
   minAmount: Prisma.Decimal | string | number;
@@ -19,7 +19,7 @@ export interface RuleLike {
 }
 
 export interface ExpenseFacts {
-  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
   scope: 'PROJECT' | 'GENERAL';
   categoryId: string;
   categoryParentId: string | null;

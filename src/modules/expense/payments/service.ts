@@ -47,8 +47,10 @@ export async function recordPayment(
   await prisma.$transaction(async (tx) => {
     const e = await tx.expense.findUnique({ where: { id: expenseId } });
     if (!e) throw new NotFoundError('Expense not found');
-    if (e.requestType === 'ADJUSTMENT')
-      throw new BusinessRuleError('Adjustments are posted when approved; there is no payment to record');
+    if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER')
+      throw new BusinessRuleError(
+        `${e.requestType === 'TRANSFER' ? 'Transfers' : 'Adjustments'} are posted when approved; there is no payment to record`,
+      );
     if (e.status !== 'APPROVED') throw new BusinessRuleError('Only approved requests can be paid');
     if (!canPay(auth, e)) throw new ForbiddenError('You are not allowed to record this payment');
     if (e.version !== input.version)

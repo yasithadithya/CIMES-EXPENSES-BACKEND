@@ -26,7 +26,7 @@ export interface ReportFilters {
   projectId?: string;
   categoryId?: string;
   /** Spend reports always stay within SPEND_WHERE; this narrows further (e.g. only bank charges). */
-  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
+  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
   paymentSource?: 'USER_ACCOUNT' | 'MAIN_ACCOUNT';
   bankAccountId?: string;
   scope?: 'PROJECT' | 'GENERAL';
@@ -422,7 +422,14 @@ function colomboDay(d: Date): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(d);
 }
 
-type MovementKind = 'TOP_UP_IN' | 'TOP_UP_OUT' | 'EXPENSE' | 'CREDIT' | 'CHARGE';
+type MovementKind =
+  | 'TOP_UP_IN'
+  | 'TOP_UP_OUT'
+  | 'TRANSFER_IN'
+  | 'TRANSFER_OUT'
+  | 'EXPENSE'
+  | 'CREDIT'
+  | 'CHARGE';
 
 /**
  * Account balances for a period, for office and company accounts: balance at the start of the period
@@ -432,8 +439,9 @@ type MovementKind = 'TOP_UP_IN' | 'TOP_UP_OUT' | 'EXPENSE' | 'CREDIT' | 'CHARGE'
  * Money moves on the account where it actually moved:
  * - a top-up is money out of the company account it was paid from and money in to the office account;
  * - an expense is money out of the office account it was paid from, or the company account Finance paid it from;
- * - an adjustment is money in (interest, credits) or out (bank charges) of the adjusted account.
- * Adjustments are dated by the bank statement date; payments by the payment date. Paid/posted money only.
+ * - an adjustment is money in (interest, credits) or out (bank charges) of the adjusted account;
+ * - a transfer is money out of the sending account (amount) and money in to the receiving one (toAmount).
+ * Adjustments and transfers are dated by the bank statement date; payments by the payment date. Paid/posted money only.
  */
 export async function accountBalances(f: ReportFilters) {
   const accountSelect = {
@@ -461,6 +469,7 @@ export async function accountBalances(f: ReportFilters) {
           status: 'PAID',
           OR: [
             { bankAccountId: { in: ids } },
+            { fromAccountId: { in: ids } },
             { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: { in: ids } } } }] },
           ],
         },
@@ -468,6 +477,7 @@ export async function accountBalances(f: ReportFilters) {
           project: { select: { code: true } },
           category: { select: { name: true } },
           bankAccount: { select: { id: true, name: true, accountNumber: true } },
+          fromAccount: { select: { id: true, name: true, accountNumber: true } },
           payment: { select: { bankAccountId: true, paidAt: true, slipOrTxnNo: true, amount: true } },
         },
       })
@@ -504,7 +514,13 @@ export async function accountBalances(f: ReportFilters) {
     // (or the USD amount of an adjustment on a USD account); the paying account uses the payment amount.
     const legs: { accountId: string; kind: MovementKind; day: string; amount: Prisma.Decimal }[] = [];
     const paidDay = colomboDay(e.payment?.paidAt ?? e.paidAt ?? e.expenseDate);
-    if (e.bankAccountId && byId.has(e.bankAccountId)) {
+    if (e.requestType === 'TRANSFER') {
+      const day = e.expenseDate.toISOString().slice(0, 10);
+      if (e.fromAccountId && byId.has(e.fromAccountId))
+        legs.push({ accountId: e.fromAccountId, kind: 'TRANSFER_OUT', day, amount: e.amount });
+      if (e.bankAccountId && byId.has(e.bankAccountId))
+        legs.push({ accountId: e.bankAccountId, kind: 'TRANSFER_IN', day, amount: e.toAmount ?? e.amount });
+    } else if (e.bankAccountId && byId.has(e.bankAccountId)) {
       const amount = byId.get(e.bankAccountId)!.currency === BASE_CURRENCY ? e.amountLkr : e.amount;
       if (e.requestType === 'ADJUSTMENT') {
         legs.push({
@@ -524,7 +540,9 @@ export async function accountBalances(f: ReportFilters) {
     }
     const from = e.payment?.bankAccountId;
     const paidFromPaymentAccount =
-      e.requestType !== 'ADJUSTMENT' && !(e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT');
+      e.requestType !== 'ADJUSTMENT' &&
+      e.requestType !== 'TRANSFER' &&
+      !(e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT');
     if (from && from !== e.bankAccountId && paidFromPaymentAccount && byId.has(from)) {
       legs.push({
         accountId: from,
@@ -537,7 +555,7 @@ export async function accountBalances(f: ReportFilters) {
     for (const leg of legs) {
       if (f.to && leg.day > f.to) continue;
       const b = buckets.get(leg.accountId)!;
-      const into = leg.kind === 'TOP_UP_IN' || leg.kind === 'CREDIT';
+      const into = leg.kind === 'TOP_UP_IN' || leg.kind === 'TRANSFER_IN' || leg.kind === 'CREDIT';
       if (f.from && leg.day < f.from) {
         b.before = into ? b.before.plus(leg.amount) : b.before.minus(leg.amount);
         continue;
@@ -559,7 +577,11 @@ export async function accountBalances(f: ReportFilters) {
         description:
           leg.kind === 'TOP_UP_OUT' && e.bankAccount
             ? `Top-up to ${label(e.bankAccount)}`
-            : leg.kind === 'EXPENSE'
+            : leg.kind === 'TRANSFER_OUT' && e.bankAccount
+              ? `Transfer to ${label(e.bankAccount)} · ${e.description}`
+              : leg.kind === 'TRANSFER_IN' && e.fromAccount
+                ? `Transfer from ${label(e.fromAccount)} · ${e.description}`
+                : leg.kind === 'EXPENSE'
               ? `${e.payeeName} · ${e.description}`
               : e.description,
         category: e.category.name,
@@ -655,7 +677,7 @@ export async function directorDashboard(auth: AuthContext) {
       AND: [SPEND_WHERE, { approvedAt: { gte: monthStart }, status: { in: ['APPROVED', 'PAID'] } }],
     }),
     sumCount({ AND: [SPEND_WHERE, { paidAt: { gte: monthStart }, status: 'PAID' }] }),
-    sumCount({ status: 'APPROVED', requestType: { not: 'ADJUSTMENT' } }),
+    sumCount({ status: 'APPROVED', requestType: { notIn: ['ADJUSTMENT', 'TRANSFER'] } }),
   ]);
 
   const trendRows = await prisma.$queryRaw<

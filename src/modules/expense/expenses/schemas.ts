@@ -12,7 +12,7 @@ export const expenseStatus = z.enum([
   'REJECTED',
   'CANCELLED',
 ]);
-export const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']);
+export const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER']);
 export const paymentSource = z.enum(['USER_ACCOUNT', 'MAIN_ACCOUNT']);
 export const adjustmentDirection = z.enum(['DEBIT', 'CREDIT']);
 export const expenseScope = z.enum(['PROJECT', 'GENERAL']);
@@ -22,13 +22,23 @@ export const expenseScope = z.enum(['PROJECT', 'GENERAL']);
  * - EXPENSE: paymentSource, scope/project, category, payee required. USER_ACCOUNT uses the caller's office account.
  * - TOP_UP: bankAccountId = office account to top up (defaults to the caller's own). Category is assigned automatically.
  * - ADJUSTMENT: bankAccountId (defaults to the caller's own), adjustmentDirection, category, proof attachment.
- * Currency: EXPENSE may be LKR or USD; TOP_UP is always LKR; ADJUSTMENT is in the adjusted account's currency.
- * exchangeRate (LKR per 1 USD) is required whenever the currency is not LKR.
+ * - TRANSFER: fromAccountId (defaults to the caller's own office account) → bankAccountId (receiving account),
+ *   transfer date, proof attachment. Category is assigned automatically. Posted on final approval.
+ * Currency: EXPENSE may be LKR or USD; TOP_UP is always LKR; ADJUSTMENT is in the adjusted account's currency;
+ * TRANSFER `amount` is in the sending account's currency (toAmount = what the receiving account gets).
+ * exchangeRate (LKR per 1 USD) is required whenever the currency is not LKR, or the two transfer accounts differ.
  */
 export const expenseInput = z.object({
   requestType: requestType.default('EXPENSE'),
   paymentSource: paymentSource.nullable().optional(),
   bankAccountId: z.string().uuid().nullable().optional(),
+  /** TRANSFER: the account the money leaves. */
+  fromAccountId: z.string().uuid().nullable().optional(),
+  /**
+   * TRANSFER across currencies: the amount the receiving account got, to match its statement to the cent.
+   * Must agree with amount × rate within 0.01; computed when left out.
+   */
+  toAmount: moneyInput.nullable().optional(),
   adjustmentDirection: adjustmentDirection.nullable().optional(),
   scope: expenseScope.default('GENERAL'),
   projectId: z.string().uuid().nullable().optional(),
@@ -131,7 +141,12 @@ export const expenseSummarySchema = z.object({
   id: z.string().uuid(),
   requestType,
   paymentSource,
+  /** TRANSFER: the receiving account. */
   bankAccount: accountRef.nullable(),
+  /** TRANSFER: the sending account. */
+  fromAccount: accountRef.nullable(),
+  /** TRANSFER: what the receiving account gets, in its currency. */
+  toAmount: z.string().nullable(),
   adjustmentDirection: adjustmentDirection.nullable(),
   scope: expenseScope,
   project: z.object({ id: z.string().uuid(), code: z.string(), name: z.string() }).nullable(),

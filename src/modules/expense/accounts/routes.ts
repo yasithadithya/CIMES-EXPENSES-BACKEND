@@ -15,7 +15,7 @@ import * as accounts from './service';
 const m = createModuleRouter('/accounts', 'Bank accounts');
 
 const accountType = z.enum(['USER', 'COMPANY']);
-const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']);
+const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER']);
 const direction = z.enum(['DEBIT', 'CREDIT']);
 
 const holder = z.object({
@@ -48,13 +48,13 @@ export const accountSchema = z.object({
 
 export const totalsSchema = z.object({
   openingBalance: z.string(),
-  /** Opening balance + paid top-ups received − paid expenses ± posted adjustments − payments made from the account */
+  /** Opening balance + paid top-ups received − paid expenses ± posted adjustments ± posted transfers − payments made from the account */
   balance: z.string(),
-  /** Expenses / debit adjustments pending approval or approved but not yet paid */
+  /** Expenses / debit adjustments / transfers out pending approval or approved but not yet paid */
   committed: z.string(),
   /** balance − committed */
   available: z.string(),
-  /** Top-ups pending approval or approved but not yet transferred */
+  /** Top-ups and transfers in, pending approval or approved but not yet transferred */
   incoming: z.string(),
 });
 
@@ -86,8 +86,9 @@ m.route({
 m.route({
   method: 'get',
   path: '/options',
-  summary: 'Active accounts for pickers (payments, top-ups, adjustments)',
-  access: { any: ['account.manage', 'account.view.all', 'expense.payment.record'] },
+  summary: 'Active accounts for pickers (payments, top-ups, adjustments, transfer destinations)',
+  // expense.create: staff choose where to transfer money from their own office account.
+  access: { any: ['account.manage', 'account.view.all', 'expense.payment.record', 'expense.create'] },
   query: z.object({ type: accountType.optional() }),
   response: z.array(
     z.object({
@@ -154,6 +155,8 @@ m.route({
         submittedBy: z.string(),
         /** In the account's currency (the LKR value for a USD expense from an office account) */
         amount: z.string(),
+        /** True for money expected in (top-ups, transfers received, credits); false for commitments out. */
+        incoming: z.boolean(),
         createdAt: z.string().datetime(),
       }),
     ),

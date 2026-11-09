@@ -8,7 +8,7 @@ import { renderReference, renderScopeKey, validateTemplate, type TemplateContext
 export const DEFAULT_TEMPLATE = 'CIMES/{YY}/{SEQ:5}';
 
 interface FormatFacts {
-  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
   scope: 'PROJECT' | 'GENERAL';
   categoryId: string;
   categoryParentId: string | null;
@@ -55,7 +55,7 @@ export async function nextSequence(tx: Tx, scopeKey: string): Promise<number> {
 export async function generateReference(
   tx: Tx,
   expense: {
-    requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
+    requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
     scope: 'PROJECT' | 'GENERAL';
     categoryId: string;
     projectId: string | null;
@@ -86,12 +86,12 @@ export async function generateReference(
   throw new BusinessRuleError('Could not allocate a unique reference number; check reference formats');
 }
 
-// ───────────── Admin: formats CRUD + preview ─────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ Admin: formats CRUD + preview â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 export interface FormatInput {
   name: string;
   template: string;
-  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | null;
+  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | null;
   scope?: 'PROJECT' | 'GENERAL' | null;
   categoryId?: string | null;
   priority: number;
@@ -172,7 +172,7 @@ export async function update(id: string, input: FormatInput, actor: AuditActor) 
 
 export async function preview(input: {
   template: string;
-  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
   scope: 'PROJECT' | 'GENERAL';
   categoryId?: string;
   projectId?: string;

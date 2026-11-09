@@ -10,8 +10,9 @@ import { BASE_CURRENCY, type Currency } from '../currency';
  *
  * Balance of an account = opening balance
  *   + paid top-ups received − paid expenses − posted debit adjustments + posted credit adjustments
- *   − payments made from it (company accounts: company-account expenses and top-ups sent to office accounts).
- * "Committed" = expenses and debit adjustments still pending approval or approved but not yet paid.
+ *   − payments made from it (company accounts: company-account expenses and top-ups sent to office accounts)
+ *   + posted transfers received (toAmount) − posted transfers sent (amount).
+ * "Committed" = expenses, debit adjustments and transfers out still pending approval or approved but not yet paid.
  * Available = balance − committed (what a new expense is checked against).
  *
  * All figures are in the account's own currency. Office accounts are LKR, so their entries count at
@@ -44,7 +45,7 @@ const holderInclude = {
     orderBy: { assignedAt: 'asc' },
     include: { user: { select: { id: true, fullName: true, username: true } } },
   },
-  _count: { select: { expenses: true, payments: true } },
+  _count: { select: { expenses: true, payments: true, transfersOut: true } },
 } as const satisfies Prisma.BankAccountInclude;
 
 type AccountRef = Pick<BankAccount, 'id' | 'openingBalance' | 'currency'>;
@@ -58,6 +59,11 @@ function inAccountCurrency(
 }
 
 type AccountRow = Prisma.BankAccountGetPayload<{ include: typeof holderInclude }>;
+
+/** Number of requests, payments and transfers touching the account. */
+function usage(a: AccountRow): number {
+  return a._count.expenses + a._count.payments + a._count.transfersOut;
+}
 
 function toDto(a: AccountRow) {
   return {
@@ -73,7 +79,7 @@ function toDto(a: AccountRow) {
     openingDate: a.openingDate.toISOString().slice(0, 10),
     notes: a.notes,
     isActive: a.isActive,
-    inUse: a._count.expenses + a._count.payments > 0,
+    inUse: usage(a) > 0,
     holders: a.assignments.map((x) => ({
       id: x.user.id,
       fullName: x.user.fullName,
@@ -110,25 +116,49 @@ export async function computeTotals(db: Db, accounts: AccountRef[], excludeExpen
       status: { in: ['PAID', ...OPEN] },
       ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}),
     },
-    _sum: { amount: true, amountLkr: true },
+    _sum: { amount: true, amountLkr: true, toAmount: true },
   });
   for (const g of groups) {
     const t = g.bankAccountId ? result.get(g.bankAccountId) : undefined;
     const account = g.bankAccountId ? byId.get(g.bankAccountId) : undefined;
     if (!t || !account) continue;
-    const sum = inAccountCurrency(account, {
-      amount: g._sum.amount ?? ZERO,
-      amountLkr: g._sum.amountLkr ?? ZERO,
-    });
+    // A transfer is received as toAmount, already in the receiving account's currency.
+    const sum =
+      g.requestType === 'TRANSFER'
+        ? (g._sum.toAmount ?? ZERO)
+        : inAccountCurrency(account, {
+            amount: g._sum.amount ?? ZERO,
+            amountLkr: g._sum.amountLkr ?? ZERO,
+          });
     const isCredit =
-      g.requestType === 'TOP_UP' || (g.requestType === 'ADJUSTMENT' && g.adjustmentDirection === 'CREDIT');
+      g.requestType === 'TOP_UP' ||
+      g.requestType === 'TRANSFER' ||
+      (g.requestType === 'ADJUSTMENT' && g.adjustmentDirection === 'CREDIT');
     if (g.status === 'PAID') {
       t.balance = isCredit ? t.balance.plus(sum) : t.balance.minus(sum);
     } else if (isCredit) {
-      if (g.requestType === 'TOP_UP') t.incoming = t.incoming.plus(sum);
+      if (g.requestType === 'TOP_UP' || g.requestType === 'TRANSFER') t.incoming = t.incoming.plus(sum);
     } else {
       t.committed = t.committed.plus(sum);
     }
+  }
+  // Transfers sent: `amount` is in the sending account's currency.
+  const sent = await db.expense.groupBy({
+    by: ['fromAccountId', 'status'],
+    where: {
+      requestType: 'TRANSFER',
+      fromAccountId: { in: accounts.map((a) => a.id) },
+      status: { in: ['PAID', ...OPEN] },
+      ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}),
+    },
+    _sum: { amount: true },
+  });
+  for (const g of sent) {
+    const t = g.fromAccountId ? result.get(g.fromAccountId) : undefined;
+    if (!t) continue;
+    const sum = g._sum.amount ?? ZERO;
+    if (g.status === 'PAID') t.balance = t.balance.minus(sum);
+    else t.committed = t.committed.plus(sum);
   }
   const paidOut = await db.payment.groupBy({
     by: ['bankAccountId'],
@@ -235,19 +265,25 @@ export async function detail(auth: AuthContext, id: string) {
         status: 'PAID',
         OR: [
           { bankAccountId: id },
+          { fromAccountId: id },
           { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: id } } }] },
         ],
       },
       include: {
         category: { select: { name: true } },
         bankAccount: { select: { name: true, accountNumber: true } },
+        fromAccount: { select: { name: true, accountNumber: true } },
         payment: { select: { amount: true, currency: true, exchangeRate: true } },
       },
       orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }],
     }),
     prisma.expense.findMany({
-      where: { bankAccountId: id, status: { in: OPEN } },
-      include: { category: { select: { name: true } } },
+      where: { OR: [{ bankAccountId: id }, { fromAccountId: id }], status: { in: OPEN } },
+      include: {
+        category: { select: { name: true } },
+        bankAccount: { select: { name: true, accountNumber: true } },
+        fromAccount: { select: { name: true, accountNumber: true } },
+      },
       orderBy: { createdAt: 'asc' },
     }),
   ]);
@@ -257,16 +293,39 @@ export async function detail(auth: AuthContext, id: string) {
   });
   const names = new Map(users.map((u) => [u.id, u.fullName]));
 
+  const acct = (x: { name: string; accountNumber: string }) => `${x.name} (${x.accountNumber})`;
+  /** Label for a transfer seen from this account. */
+  const transferText = (e: (typeof open)[number] | (typeof posted)[number]) =>
+    e.bankAccountId === id
+      ? `Transfer from ${e.fromAccount ? acct(e.fromAccount) : 'another account'} · ${e.description}`
+      : `Transfer to ${e.bankAccount ? acct(e.bankAccount) : 'another account'} · ${e.description}`;
+
   let running = a.openingBalance;
   const entries = posted.map((e) => {
     // A top-up is money in for the office account it went to, money out for the company account it was paid from.
+    // A transfer is money in for the receiving account (bankAccountId), money out for the sender (fromAccountId).
     const own = e.bankAccountId === id;
+    const isTransfer = e.requestType === 'TRANSFER';
     const credit =
       own &&
-      (e.requestType === 'TOP_UP' || (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT'));
-    // Entries posted to this account use its currency; payments made from it use the payment amount (already in its currency).
-    const amount = own ? inAccountCurrency(a, e) : (e.payment?.amount ?? e.amount);
+      (e.requestType === 'TOP_UP' ||
+        isTransfer ||
+        (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT'));
+    // Entries posted to this account use its currency; payments made from it use the payment amount (already in
+    // its currency). Transfers: the sender's amount, or what the receiver got (toAmount).
+    const amount = isTransfer
+      ? own
+        ? (e.toAmount ?? e.amount)
+        : e.amount
+      : own
+        ? inAccountCurrency(a, e)
+        : (e.payment?.amount ?? e.amount);
     running = credit ? running.plus(amount) : running.minus(amount);
+    // The other side of a cross-currency transfer, shown as the "original" amount.
+    const transferOther =
+      isTransfer && own && e.currency !== a.currency
+        ? { amount: e.amount.toFixed(2), currency: e.currency, exchangeRate: e.exchangeRate?.toFixed(4) ?? null }
+        : null;
     return {
       id: e.id,
       date: e.paidAt,
@@ -274,17 +333,19 @@ export async function detail(auth: AuthContext, id: string) {
       requestType: e.requestType,
       adjustmentDirection: e.adjustmentDirection,
       category: e.category.name,
-      description:
-        !own && e.requestType === 'TOP_UP' && e.bankAccount
-          ? `Top-up to ${e.bankAccount.name} (${e.bankAccount.accountNumber})`
+      description: isTransfer
+        ? transferText(e)
+        : !own && e.requestType === 'TOP_UP' && e.bankAccount
+          ? `Top-up to ${acct(e.bankAccount)}`
           : e.description,
       payeeName: e.payeeName,
       submittedBy: names.get(e.submittedById) ?? 'Unknown',
       debit: credit ? null : amount.toFixed(2),
       credit: credit ? amount.toFixed(2) : null,
       balance: running.toFixed(2),
-      original:
-        e.currency !== a.currency
+      original: isTransfer
+        ? transferOther
+        : e.currency !== a.currency
           ? {
               amount: e.amount.toFixed(2),
               currency: e.currency,
@@ -298,18 +359,27 @@ export async function detail(auth: AuthContext, id: string) {
     account: toDto(a),
     totals: totalsDto(a, totals.get(a.id)),
     entries,
-    open: open.map((e) => ({
-      id: e.id,
-      referenceNo: e.referenceNo,
-      requestType: e.requestType,
-      adjustmentDirection: e.adjustmentDirection,
-      status: e.status as 'PENDING_APPROVAL' | 'APPROVED',
-      category: e.category.name,
-      description: e.description,
-      submittedBy: names.get(e.submittedById) ?? 'Unknown',
-      amount: inAccountCurrency(a, e).toFixed(2),
-      createdAt: e.createdAt,
-    })),
+    open: open.map((e) => {
+      const isTransfer = e.requestType === 'TRANSFER';
+      const own = e.bankAccountId === id;
+      return {
+        id: e.id,
+        referenceNo: e.referenceNo,
+        requestType: e.requestType,
+        adjustmentDirection: e.adjustmentDirection,
+        status: e.status as 'PENDING_APPROVAL' | 'APPROVED',
+        category: e.category.name,
+        description: isTransfer ? transferText(e) : e.description,
+        submittedBy: names.get(e.submittedById) ?? 'Unknown',
+        amount: (isTransfer ? (own ? (e.toAmount ?? e.amount) : e.amount) : inAccountCurrency(a, e)).toFixed(2),
+        /** Money expected in (top-ups and transfers received) rather than committed out. */
+        incoming:
+          e.requestType === 'TOP_UP' ||
+          (isTransfer && own) ||
+          (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT'),
+        createdAt: e.createdAt,
+      };
+    }),
   };
 }
 
@@ -385,7 +455,7 @@ export async function update(id: string, input: Omit<AccountInput, 'type'>, acto
     if (clash) throw fieldError('accountNumber', 'This account number already exists');
     if (input.currency !== before.currency) {
       assertCurrencyAllowed(before.type, input.currency);
-      if (before._count.expenses + before._count.payments > 0) {
+      if (usage(before) > 0) {
         throw fieldError('currency', 'The currency cannot change once the account has transactions');
       }
     }

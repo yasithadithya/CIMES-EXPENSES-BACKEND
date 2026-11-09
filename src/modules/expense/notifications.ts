@@ -17,6 +17,7 @@ async function load(expenseId: string) {
       category: { select: { name: true } },
       project: { select: { code: true } },
       bankAccount: { select: { name: true, accountNumber: true } },
+      fromAccount: { select: { name: true, accountNumber: true } },
     },
   });
 }
@@ -24,6 +25,9 @@ async function load(expenseId: string) {
 type Loaded = NonNullable<Awaited<ReturnType<typeof load>>>;
 
 function summary(e: Loaded): string {
+  if (e.requestType === 'TRANSFER') {
+    return `Transfer ${formatWithLkr(e)} · ${e.fromAccount?.name ?? '?'} → ${e.bankAccount?.name ?? '?'}`;
+  }
   if (e.requestType !== 'EXPENSE') {
     const acct = e.bankAccount ? ` · ${e.bankAccount.name}` : '';
     return `${REQUEST_TYPE_LABEL[e.requestType]} ${formatWithLkr(e)}${acct}`;
@@ -33,19 +37,20 @@ function summary(e: Loaded): string {
 
 const label = (e: Loaded) => REQUEST_TYPE_LABEL[e.requestType];
 
-/** Current holders of the entry's account, except `exclude`. */
+/** Current holders of the entry's account (both accounts for a transfer), except `exclude`. */
 async function accountHolders(e: Loaded, exclude: string): Promise<string[]> {
-  if (!e.bankAccountId) return [];
+  const ids = [e.bankAccountId, e.fromAccountId].filter((x): x is string => !!x);
+  if (!ids.length) return [];
   const rows = await prisma.bankAccountAssignment.findMany({
     where: {
-      accountId: e.bankAccountId,
+      accountId: { in: ids },
       unassignedAt: null,
       userId: { not: exclude },
       user: { isActive: true },
     },
     select: { userId: true },
   });
-  return rows.map((r) => r.userId);
+  return [...new Set(rows.map((r) => r.userId))];
 }
 
 async function paymentRecorders(exclude: string): Promise<string[]> {
@@ -115,11 +120,12 @@ export function registerExpenseNotifications(): void {
     const e = await load(expenseId);
     if (!e) return;
 
-    if (e.requestType === 'ADJUSTMENT') {
+    if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER') {
+      const transfer = e.requestType === 'TRANSFER';
       await notify([e.submittedById, ...(await accountHolders(e, e.submittedById))], {
         type: 'expense.approved',
-        title: `Adjustment approved · ${referenceNo}`,
-        body: `${summary(e)} was approved and posted to the account.`,
+        title: `${transfer ? 'Transfer' : 'Adjustment'} approved · ${referenceNo}`,
+        body: `${summary(e)} was approved and posted to ${transfer ? 'both accounts' : 'the account'}.`,
         link: `/m/expenses/${e.id}`,
       });
       return;
