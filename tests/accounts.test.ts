@@ -619,6 +619,165 @@ describe('USD company accounts and conversion rates', () => {
   });
 });
 
+describe('transfers between accounts', () => {
+  beforeEach(async () => {
+    await prisma.expenseCategory.create({
+      data: { code: 'TRF', name: 'Account transfer', appliesTo: 'GENERAL', kind: 'TRANSFER' },
+    });
+    await prisma.approvalRule.create({
+      data: {
+        name: 'Transfers',
+        requestType: 'TRANSFER',
+        minAmount: '0',
+        levels: {
+          create: [{ levelNo: 1, approverType: 'ROLE', roleId: f.directorRole.id, label: 'Director' }],
+        },
+      },
+    });
+    await prisma.bankAccount.update({ where: { id: f.company.id }, data: { openingBalance: '100000' } });
+  });
+
+  const transfer = (
+    amount: string,
+    bankAccountId: string,
+    fileIds: string[],
+    extra: { fromAccountId?: string; currency?: 'LKR' | 'USD'; exchangeRate?: string; toAmount?: string } = {},
+  ) => ({
+    requestType: 'TRANSFER' as const,
+    bankAccountId,
+    fromAccountId: extra.fromAccountId ?? null,
+    scope: 'GENERAL' as const,
+    expenseDate: '2026-10-20',
+    amount,
+    currency: extra.currency ?? ('LKR' as const),
+    exchangeRate: extra.exchangeRate ?? null,
+    toAmount: extra.toAmount ?? null,
+    description: 'Return unused site money',
+    fileIds,
+    submit: true,
+  });
+  const balances = async () => {
+    const list = await accounts.list({});
+    return (id: string) => list.find((a) => a.id === id)!.totals;
+  };
+
+  it('staff send from their office account; posted to both accounts on approval, never as spend', async () => {
+    const staff = await authFor(f.staff.id);
+    await expect(createExpense(staff, transfer('4000', f.company.id, []))).rejects.toMatchObject({
+      code: 'BUSINESS_RULE', // proof required
+    });
+    let e = await createExpense(staff, transfer('4000', f.company.id, [(await proofFile(f.staff.id)).id]));
+    expect(e).toMatchObject({ status: 'PENDING_APPROVAL', paymentSource: 'USER_ACCOUNT', toAmount: '4000.00' });
+    expect(e.fromAccount?.id).toBe(f.office.id);
+    expect(e.bankAccount?.id).toBe(f.company.id);
+    let t = await balances();
+    expect(t(f.office.id)).toMatchObject({ committed: '4000.00', available: '6000.00' });
+    expect(t(f.company.id)).toMatchObject({ incoming: '4000.00', balance: '100000.00' });
+
+    e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
+    expect(e).toMatchObject({ status: 'PAID' });
+    expect(e.referenceNo).toBeTruthy();
+    expect(e.can.pay).toBe(false);
+    t = await balances();
+    expect(t(f.office.id)).toMatchObject({ balance: '6000.00', committed: '0.00' });
+    expect(t(f.company.id)).toMatchObject({ balance: '104000.00', incoming: '0.00' });
+
+    const office = await accounts.detail(staff, f.office.id);
+    expect(office.entries.map((x) => [x.requestType, x.debit, x.credit, x.balance])).toEqual([
+      ['TRANSFER', '4000.00', null, '6000.00'],
+    ]);
+    expect(office.entries[0]!.description).toContain('Transfer to Main');
+    const company = await accounts.detail(await authFor(f.fin.id), f.company.id);
+    expect(company.entries.map((x) => [x.debit, x.credit, x.balance])).toEqual([
+      [null, '4000.00', '104000.00'],
+    ]);
+
+    const m = await accountBalances({ dateBasis: 'paidAt' });
+    expect(m.rows.map((r) => [r.accountId, r.kind, r.amount]).sort()).toEqual(
+      [
+        [f.company.id, 'TRANSFER_IN', '4000.00'],
+        [f.office.id, 'TRANSFER_OUT', '4000.00'],
+      ].sort(),
+    );
+    expect(await byCategory({ dateBasis: 'expenseDate' })).toEqual([]);
+  });
+
+  it('cannot exceed the office balance, send to the same account, or send from someone else’s account', async () => {
+    const staff = await authFor(f.staff.id);
+    const proof = async () => [(await proofFile(f.staff.id)).id];
+    await expect(createExpense(staff, transfer('10000.01', f.company.id, await proof()))).rejects.toMatchObject(
+      { code: 'BUSINESS_RULE' },
+    );
+    await expect(createExpense(staff, transfer('10', f.office.id, await proof()))).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+    await expect(
+      createExpense(staff, transfer('10', f.office.id, await proof(), { fromAccountId: f.company.id })),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+
+  it('Finance moves money between company accounts across currencies with a rate', async () => {
+    const dollars = await prisma.bankAccount.create({
+      data: {
+        type: 'COMPANY',
+        name: 'USD',
+        bankName: 'COM',
+        accountNumber: 'USD-1',
+        accountName: 'CIMES',
+        currency: 'USD',
+        openingBalance: '1000',
+      },
+    });
+    const fin = await authFor(f.fin.id);
+    const proof = async () => [(await proofFile(f.fin.id)).id];
+    const usd = { fromAccountId: dollars.id, currency: 'USD' as const };
+    // USD → LKR needs a rate; the amount must be in the sending account's currency.
+    await expect(createExpense(fin, transfer('100', f.company.id, await proof(), usd))).rejects.toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+    await expect(
+      createExpense(fin, transfer('100', f.company.id, await proof(), { fromAccountId: dollars.id })),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    let e = await createExpense(
+      fin,
+      transfer('100', f.company.id, await proof(), { ...usd, exchangeRate: '300' }),
+    );
+    expect(e).toMatchObject({ currency: 'USD', amount: '100.00', amountLkr: '30000.00', toAmount: '30000.00' });
+    e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
+
+    // LKR → USD: the receiving bank's figure is accepted when within a cent.
+    await expect(
+      createExpense(
+        fin,
+        transfer('10000', dollars.id, await proof(), {
+          fromAccountId: f.company.id,
+          exchangeRate: '301',
+          toAmount: '40',
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    let back = await createExpense(
+      fin,
+      transfer('10000', dollars.id, await proof(), {
+        fromAccountId: f.company.id,
+        exchangeRate: '301',
+        toAmount: '33.23',
+      }),
+    );
+    expect(back).toMatchObject({ currency: 'LKR', amountLkr: '10000.00', toAmount: '33.23' });
+    back = await expenses.approvalAction(await authFor(f.d1.id), back.id, 'approve', back.version);
+
+    const t = await balances();
+    expect(t(dollars.id).balance).toBe('933.23');
+    expect(t(f.company.id).balance).toBe('120000.00');
+    const ledger = await accounts.detail(fin, f.company.id);
+    expect(ledger.entries).toMatchObject([
+      { credit: '30000.00', original: { amount: '100.00', currency: 'USD', exchangeRate: '300.0000' } },
+      { debit: '10000.00', original: null },
+    ]);
+  });
+});
+
 describe('account assignment', () => {
   it('moves a user to a new account and keeps one open assignment per user', async () => {
     const second = await prisma.bankAccount.create({

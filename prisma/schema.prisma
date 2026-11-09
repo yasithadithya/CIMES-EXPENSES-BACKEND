@@ -211,11 +211,13 @@ model PushSubscription {
 // ───────────────────────────── Expense module ─────────────────────────────
 
 /// EXPENSE = spending; TOP_UP = transfer from a company account into a user's office account;
-/// ADJUSTMENT = bank charges / interest etc. found on the statement but not raised in the system.
+/// ADJUSTMENT = bank charges / interest etc. found on the statement but not raised in the system;
+/// TRANSFER = money moved between two accounts in the system (posted on final approval).
 enum RequestType {
   EXPENSE
   TOP_UP
   ADJUSTMENT
+  TRANSFER
 }
 
 /// Where the money comes from.
@@ -243,6 +245,7 @@ enum CategoryKind {
   EXPENSE
   TOP_UP
   ADJUSTMENT
+  TRANSFER
 }
 
 enum ExpenseScope {
@@ -260,6 +263,7 @@ enum RuleRequestType {
   EXPENSE
   TOP_UP
   ADJUSTMENT
+  TRANSFER
   ANY
 }
 
@@ -329,8 +333,13 @@ model Expense {
   id                  String               @id @default(uuid()) @db.Uuid
   requestType         RequestType
   paymentSource       PaymentSource
-  /// USER_ACCOUNT expense / TOP_UP: the office account. ADJUSTMENT: the account adjusted. MAIN_ACCOUNT expense: null.
+  /// USER_ACCOUNT expense / TOP_UP: the office account. ADJUSTMENT: the account adjusted.
+  /// TRANSFER: the account receiving the money. MAIN_ACCOUNT expense: null.
   bankAccountId       String?              @db.Uuid
+  /// TRANSFER only: the account the money leaves. `amount`/`currency` are in this account's currency.
+  fromAccountId       String?              @db.Uuid
+  /// TRANSFER only: what the receiving account gets, in its currency (differs from `amount` across currencies).
+  toAmount            Decimal?             @db.Decimal(14, 2)
   /// ADJUSTMENT only
   adjustmentDirection AdjustmentDirection?
   scope               ExpenseScope
@@ -366,12 +375,14 @@ model Expense {
 
   project     Project?              @relation(fields: [projectId], references: [id])
   category    ExpenseCategory       @relation(fields: [categoryId], references: [id])
-  bankAccount BankAccount?          @relation(fields: [bankAccountId], references: [id])
+  bankAccount BankAccount?          @relation("ExpenseAccount", fields: [bankAccountId], references: [id])
+  fromAccount BankAccount?          @relation("TransferFrom", fields: [fromAccountId], references: [id])
   steps       ExpenseApprovalStep[]
   payment     Payment?
 
   @@index([status])
   @@index([bankAccountId, status])
+  @@index([fromAccountId, status])
   @@index([submittedById, createdAt])
   @@index([projectId])
   @@index([categoryId])
@@ -497,9 +508,10 @@ model BankAccount {
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
 
-  assignments BankAccountAssignment[]
-  expenses    Expense[]
-  payments    Payment[]
+  assignments  BankAccountAssignment[]
+  expenses     Expense[]               @relation("ExpenseAccount")
+  transfersOut Expense[]               @relation("TransferFrom")
+  payments     Payment[]
 
   @@index([type, isActive])
 }

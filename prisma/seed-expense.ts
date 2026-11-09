@@ -35,6 +35,8 @@ const CATEGORIES: CategorySeed[] = [
   { code: 'ADJ-CHG', name: 'Bank charges', appliesTo: 'GENERAL', kind: 'ADJUSTMENT' },
   { code: 'ADJ-INT', name: 'Interest', appliesTo: 'GENERAL', kind: 'ADJUSTMENT' },
   { code: 'ADJ-OTH', name: 'Other adjustment', appliesTo: 'GENERAL', kind: 'ADJUSTMENT' },
+  // Used automatically for transfers between accounts.
+  { code: 'TRF', name: 'Account transfer', appliesTo: 'GENERAL', kind: 'TRANSFER' },
 ];
 
 async function seedCategories(prisma: PrismaClient): Promise<void> {
@@ -72,9 +74,28 @@ async function seedReferenceFormat(prisma: PrismaClient): Promise<void> {
  * - Expenses ≤ 50,000 → Director; > 50,000 → Finance then Director.
  * - Top-ups → Finance then Director (Finance-raised top-ups go straight to the Director).
  * - Adjustments → Director.
+ * - Transfers between accounts → Director (also added to an existing matrix that has no transfer rule).
  */
+async function seedTransferRule(prisma: PrismaClient, director: string): Promise<void> {
+  if ((await prisma.approvalRule.count({ where: { requestType: 'TRANSFER' } })) > 0) return;
+  await prisma.approvalRule.create({
+    data: {
+      name: 'Account transfers',
+      requestType: 'TRANSFER',
+      minAmount: '0',
+      maxAmount: null,
+      levels: { create: [{ levelNo: 1, approverType: 'ROLE', roleId: director, label: 'Director' }] },
+    },
+  });
+  console.log('✓ Approval rule for account transfers');
+}
+
 async function seedApprovalMatrix(prisma: PrismaClient, roles: Map<string, string>): Promise<void> {
-  if ((await prisma.approvalRule.count()) > 0) return;
+  const directorId = roles.get('Director');
+  if ((await prisma.approvalRule.count()) > 0) {
+    if (directorId) await seedTransferRule(prisma, directorId);
+    return;
+  }
   const director = roles.get('Director');
   const finance = roles.get('Finance');
   if (!director || !finance) return;
@@ -125,6 +146,7 @@ async function seedApprovalMatrix(prisma: PrismaClient, roles: Map<string, strin
     },
   });
   console.log('✓ Sample approval matrix (4 rules)');
+  await seedTransferRule(prisma, director);
 }
 
 async function seedSettings(prisma: PrismaClient): Promise<void> {

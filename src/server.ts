@@ -4,6 +4,7 @@ import { env } from './config/env';
 import { prisma } from './core/db';
 import { logger } from './core/logger';
 import { syncPermissions } from './core/permissions';
+import { startKeepAlive } from './core/system/keep-alive';
 import { registerEventHandlers, registerModules } from './bootstrap';
 
 async function main(): Promise<void> {
@@ -16,11 +17,13 @@ async function main(): Promise<void> {
   const server = app.listen(env.PORT, () => {
     logger.info(`CIMES API listening on http://localhost:${env.PORT} (${env.NODE_ENV})`);
   });
+  const stopKeepAlive = env.NODE_ENV === 'test' ? undefined : startKeepAlive();
 
   let shuttingDown = false;
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopKeepAlive?.();
     logger.info({ signal }, 'Shutting down');
     const force = setTimeout(() => {
       logger.error('Forced shutdown after timeout');

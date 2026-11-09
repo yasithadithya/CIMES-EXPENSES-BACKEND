@@ -221,9 +221,9 @@ export async function act(tx: Tx, input: ActInput): Promise<ActResult> {
   } else if (finalApproval) {
     const ref = await generateReference(tx, expense, now);
     referenceNo = ref.referenceNo;
-    // Adjustments already happened at the bank: final approval posts them to the account (PAID) on the
-    // statement date. Everything else waits for a payment to be recorded.
-    const posted = expense.requestType === 'ADJUSTMENT';
+    // Adjustments and transfers already happened at the bank: final approval posts them to the account(s)
+    // (PAID) on the statement date. Everything else waits for a payment to be recorded.
+    const posted = expense.requestType === 'ADJUSTMENT' || expense.requestType === 'TRANSFER';
     const statementDate = `${expense.expenseDate.toISOString().slice(0, 10)}T12:00:00+05:30`;
     updated = await tx.expense.update({
       where: { id: expense.id },

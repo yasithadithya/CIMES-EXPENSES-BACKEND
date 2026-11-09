@@ -38,6 +38,10 @@ const envSchema = z
     VAPID_PUBLIC_KEY: optionalString,
     VAPID_PRIVATE_KEY: optionalString,
     VAPID_SUBJECT: optionalString,
+    // Self-ping after this many idle minutes so the host doesn't put the server to sleep.
+    // Falls back to RENDER_EXTERNAL_URL (set automatically on Render). Unset both to disable.
+    KEEP_ALIVE_URL: optionalString.pipe(z.string().url().optional()),
+    KEEP_ALIVE_IDLE_MINUTES: z.coerce.number().positive().default(14),
     SEED_ADMIN_USERNAME: optionalString,
     SEED_ADMIN_EMAIL: optionalString,
     SEED_ADMIN_PASSWORD: optionalString,

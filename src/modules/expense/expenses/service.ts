@@ -1,7 +1,7 @@
 import { Prisma, type Expense, type ExpenseStatus } from '@prisma/client';
 import type { z } from 'zod';
 import type { AuthContext } from '../../../core/auth';
-import { prisma, type Tx } from '../../../core/db';
+import { prisma, withTx, type Tx } from '../../../core/db';
 import { events } from '../../../core/events';
 import {
   BusinessRuleError,
@@ -16,7 +16,7 @@ import { actorFrom, recordAudit } from '../../audit';
 import { listForOwner, syncAttachments } from '../../files';
 import { availableBalance, currentAccountOf } from '../accounts/service';
 import { act, isEligible, snapshotSteps, type ApprovalAction } from '../approvals/engine';
-import { BASE_CURRENCY, toLkr, type Currency } from '../currency';
+import { BASE_CURRENCY, convert, toLkr, type Currency } from '../currency';
 import { formatLkr } from '../format';
 import { canViewExpense } from './access';
 import type { expenseInput, listAllQuery } from './schemas';
@@ -27,11 +27,14 @@ const EXPENSE_FILE_KINDS = ['RECEIPT', 'PRODUCT_PHOTO', 'OTHER'] as const;
 type ExpenseInput = z.output<typeof expenseInput>;
 type ListQuery = z.output<typeof listAllQuery>;
 
+const accountRefSelect = {
+  select: { id: true, type: true, name: true, bankName: true, accountNumber: true, currency: true },
+} as const;
+
 const summaryInclude = {
   project: { select: { id: true, code: true, name: true } },
-  bankAccount: {
-    select: { id: true, type: true, name: true, bankName: true, accountNumber: true, currency: true },
-  },
+  bankAccount: accountRefSelect,
+  fromAccount: accountRefSelect,
   category: { select: { id: true, code: true, name: true, parent: { select: { name: true } } } },
 } as const satisfies Prisma.ExpenseInclude;
 
@@ -66,6 +69,8 @@ async function toSummaries(rows: SummaryRow[]) {
     requestType: r.requestType,
     paymentSource: r.paymentSource,
     bankAccount: r.bankAccount,
+    fromAccount: r.fromAccount,
+    toAmount: r.toAmount?.toFixed(2) ?? null,
     adjustmentDirection: r.adjustmentDirection,
     scope: r.scope,
     project: r.project,
@@ -100,7 +105,7 @@ export type ExpenseSummary = Awaited<ReturnType<typeof toSummaries>>[number];
 
 // ───────────── Validation ─────────────
 
-/** Who may raise each request type: expenses need expense.create; top-ups and adjustments also allow account.manage (Finance). */
+/** Who may raise each request type: expenses need expense.create; top-ups, adjustments and transfers also allow account.manage (Finance). */
 export function canRaise(auth: AuthContext, requestType: Expense['requestType']): boolean {
   if (auth.permissions.has('expense.create')) return true;
   return requestType !== 'EXPENSE' && auth.permissions.has('account.manage');
@@ -111,6 +116,8 @@ interface EntryData {
   requestType: Expense['requestType'];
   paymentSource: Expense['paymentSource'];
   bankAccountId: string | null;
+  fromAccountId: string | null;
+  toAmount: Prisma.Decimal | null;
   adjustmentDirection: Expense['adjustmentDirection'];
   scope: Expense['scope'];
   projectId: string | null;
@@ -121,6 +128,8 @@ interface EntryData {
   exchangeRate: Prisma.Decimal | null;
   amountLkr: Prisma.Decimal;
 }
+
+const NOT_A_TRANSFER = { fromAccountId: null, toAmount: null } as const;
 
 /**
  * Currency columns for a request. A rate (LKR per 1 USD) is required for non-LKR amounts so approval
@@ -190,6 +199,69 @@ function todayColombo(): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
 }
 
+/**
+ * A transfer between two accounts in the system. Staff can send from their own office account to any
+ * account; account.manage (Finance) can transfer between any two accounts.
+ * `amount` is in the sending account's currency. A rate (LKR per 1 USD) is needed when the accounts'
+ * currencies differ, or the sender is USD (so the LKR value is known).
+ */
+async function validateTransfer(tx: Tx, auth: AuthContext, input: ExpenseInput): Promise<EntryData> {
+  const own = await currentAccountOf(tx, auth.user.id);
+  const fromId = input.fromAccountId ?? own?.id;
+  if (!fromId)
+    throw fieldError('fromAccountId', 'No office account is assigned to you. Choose the account to send from.');
+  const from = await tx.bankAccount.findUnique({ where: { id: fromId } });
+  if (!from || !from.isActive) throw fieldError('fromAccountId', 'Account not found or inactive');
+  if (own?.id !== from.id && !auth.permissions.has('account.manage')) {
+    throw new ForbiddenError('You can only transfer money out of your own office account');
+  }
+  if (!input.bankAccountId) throw fieldError('bankAccountId', 'Choose the account receiving the money');
+  const to = await tx.bankAccount.findUnique({ where: { id: input.bankAccountId } });
+  if (!to || !to.isActive) throw fieldError('bankAccountId', 'Account not found or inactive');
+  if (to.id === from.id) throw fieldError('bankAccountId', 'Choose a different account from the sending one');
+
+  const category = await tx.expenseCategory.findFirst({
+    where: { kind: 'TRANSFER', isActive: true, children: { none: { isActive: true } } },
+    orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+  });
+  if (!category)
+    throw new BusinessRuleError('No transfer category is set up. Ask an administrator to add one.');
+  if (input.expenseDate > todayColombo())
+    throw fieldError('expenseDate', 'The transfer date cannot be in the future');
+  if (input.currency !== from.currency)
+    throw fieldError('currency', `Transfers from this account are in ${from.currency}`);
+
+  let rate: Prisma.Decimal | null = null;
+  if (from.currency !== BASE_CURRENCY || to.currency !== from.currency) {
+    if (!input.exchangeRate) throw fieldError('exchangeRate', 'Enter the conversion rate (LKR per 1 USD)');
+    rate = new Prisma.Decimal(input.exchangeRate);
+  }
+  let toAmount = convert(input.amount, from.currency, to.currency, rate);
+  if (input.toAmount && from.currency !== to.currency) {
+    // Accept the receiving bank's figure when it only differs by rounding.
+    const given = new Prisma.Decimal(input.toAmount);
+    if (given.minus(toAmount).abs().greaterThan('0.01'))
+      throw fieldError('toAmount', `Should be ${to.currency} ${toAmount.toFixed(2)} at this rate`);
+    toAmount = given;
+  }
+  return {
+    currency: from.currency,
+    exchangeRate: rate,
+    amountLkr: toLkr(input.amount, from.currency, rate),
+    requestType: 'TRANSFER',
+    paymentSource: from.type === 'USER' ? 'USER_ACCOUNT' : 'MAIN_ACCOUNT',
+    bankAccountId: to.id,
+    fromAccountId: from.id,
+    toAmount,
+    adjustmentDirection: null,
+    scope: 'GENERAL',
+    projectId: null,
+    categoryId: category.id,
+    payeeName: to.accountName,
+    payeeDetails: `${from.name} (${from.accountNumber}) → ${to.name} (${to.accountNumber})`,
+  };
+}
+
 async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Promise<EntryData> {
   if (!canRaise(auth, input.requestType))
     throw new ForbiddenError('You are not allowed to raise this request');
@@ -207,6 +279,7 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
       throw fieldError('currency', 'Top-ups are in LKR (the office account currency)');
     return {
       ...currencyData(input, BASE_CURRENCY),
+      ...NOT_A_TRANSFER,
       requestType: 'TOP_UP',
       paymentSource: 'MAIN_ACCOUNT',
       bankAccountId: account.id,
@@ -231,6 +304,7 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
       throw fieldError('currency', `Adjustments on this account are in ${account.currency}`);
     return {
       ...currencyData(input, account.currency as Currency),
+      ...NOT_A_TRANSFER,
       requestType: 'ADJUSTMENT',
       paymentSource: account.type === 'USER' ? 'USER_ACCOUNT' : 'MAIN_ACCOUNT',
       bankAccountId: account.id,
@@ -242,6 +316,8 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
       payeeDetails: `${account.name} · ${account.accountNumber}`,
     };
   }
+
+  if (input.requestType === 'TRANSFER') return validateTransfer(tx, auth, input);
 
   // EXPENSE
   if (!input.paymentSource) throw fieldError('paymentSource', 'Choose which account pays');
@@ -268,6 +344,7 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
   if (payeeName.length < 2) throw fieldError('payeeName', 'Enter the payee');
   return {
     ...currencyData(input, input.currency),
+    ...NOT_A_TRANSFER,
     requestType: 'EXPENSE',
     paymentSource: input.paymentSource,
     bankAccountId,
@@ -283,12 +360,25 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
 /**
  * Office-account expenses may not exceed the available balance (balance − pending/approved commitments).
  * Office accounts are LKR, so the LKR value is checked (a USD expense uses its rate).
+ * Transfers out of an office account are checked the same way.
  */
 async function assertWithinBalance(
   tx: Tx,
-  e: Pick<Expense, 'requestType' | 'paymentSource' | 'bankAccountId' | 'amountLkr'>,
+  e: Pick<Expense, 'requestType' | 'paymentSource' | 'bankAccountId' | 'fromAccountId' | 'amountLkr'>,
   selfId?: string,
 ): Promise<void> {
+  if (e.requestType === 'TRANSFER') {
+    if (e.paymentSource !== 'USER_ACCOUNT' || !e.fromAccountId) return;
+    const from = await tx.bankAccount.findUniqueOrThrow({ where: { id: e.fromAccountId } });
+    const available = await availableBalance(tx, from, selfId);
+    if (e.amountLkr.greaterThan(available)) {
+      throw new BusinessRuleError(
+        `The amount is more than the available balance of ${from.name} (${formatLkr(available)}).`,
+        { available: available.toFixed(2) },
+      );
+    }
+    return;
+  }
   if (e.requestType !== 'EXPENSE' || e.paymentSource !== 'USER_ACCOUNT' || !e.bankAccountId) return;
   const account = await tx.bankAccount.findUniqueOrThrow({ where: { id: e.bankAccountId } });
   const available = await availableBalance(tx, account, selfId);
@@ -305,6 +395,8 @@ function snapshotForAudit(e: Expense) {
     requestType: e.requestType,
     paymentSource: e.paymentSource,
     bankAccountId: e.bankAccountId,
+    fromAccountId: e.fromAccountId,
+    toAmount: e.toAmount?.toFixed(2) ?? null,
     adjustmentDirection: e.adjustmentDirection,
     scope: e.scope,
     projectId: e.projectId,
@@ -355,13 +447,13 @@ async function submitInTx(tx: Tx, auth: AuthContext, e: Expense): Promise<Expens
   if (e.status !== 'DRAFT' && e.status !== 'RETURNED')
     throw new BusinessRuleError('Only drafts or returned expenses can be submitted');
   await assertWithinBalance(tx, e, e.id);
-  if (e.requestType === 'ADJUSTMENT') {
+  if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER') {
     const proofs = await tx.file.count({
       where: { ownerType: EXPENSE_OWNER, ownerId: e.id, status: 'READY' },
     });
     if (proofs === 0)
       throw new BusinessRuleError(
-        'Attach proof (bank statement or bank advice) before submitting the adjustment',
+        `Attach proof (bank statement or bank advice) before submitting the ${e.requestType === 'TRANSFER' ? 'transfer' : 'adjustment'}`,
       );
   }
   if (e.requestType === 'EXPENSE') {
@@ -392,7 +484,7 @@ async function submitInTx(tx: Tx, auth: AuthContext, e: Expense): Promise<Expens
 }
 
 export async function create(auth: AuthContext, input: ExpenseInput & { submit: boolean }) {
-  const e = await prisma.$transaction(async (tx) => {
+  const e = await withTx(async (tx) => {
     const data = await validateInput(tx, auth, input);
     const amount = new Prisma.Decimal(input.amount);
     await assertWithinBalance(tx, data);
@@ -427,7 +519,7 @@ export async function create(auth: AuthContext, input: ExpenseInput & { submit: 
 }
 
 export async function update(auth: AuthContext, id: string, input: ExpenseInput & { version: number }) {
-  await prisma.$transaction(async (tx) => {
+  await withTx(async (tx) => {
     const e = await tx.expense.findUnique({ where: { id } });
     if (!e) throw new NotFoundError('Expense not found');
     assertSubmitter(auth, e);
@@ -468,7 +560,7 @@ export async function update(auth: AuthContext, id: string, input: ExpenseInput 
 }
 
 export async function submit(auth: AuthContext, id: string, version: number) {
-  await prisma.$transaction(async (tx) => {
+  await withTx(async (tx) => {
     const e = await tx.expense.findUnique({ where: { id } });
     if (!e) throw new NotFoundError('Expense not found');
     assertSubmitter(auth, e);
@@ -481,7 +573,7 @@ export async function submit(auth: AuthContext, id: string, version: number) {
 
 /** Submitter withdraws a DRAFT or RETURNED expense (status CANCELLED; nothing is deleted). */
 export async function discard(auth: AuthContext, id: string, version: number) {
-  await prisma.$transaction(async (tx) => {
+  await withTx(async (tx) => {
     const e = await tx.expense.findUnique({ where: { id } });
     if (!e) throw new NotFoundError('Expense not found');
     assertSubmitter(auth, e);
@@ -507,7 +599,7 @@ export async function discard(auth: AuthContext, id: string, version: number) {
 
 /** Cancel an APPROVED (not yet paid) expense. Its reference number is kept and never reused. */
 export async function cancelApproved(auth: AuthContext, id: string, version: number, reason: string) {
-  await prisma.$transaction(async (tx) => {
+  await withTx(async (tx) => {
     const e = await tx.expense.findUnique({ where: { id } });
     if (!e) throw new NotFoundError('Expense not found');
     if (e.status !== 'APPROVED')
@@ -567,13 +659,13 @@ export async function approvalAction(
 
 /**
  * Who records the payment: the submitter for expenses paid from their office account (Finance may also do it);
- * Finance for company-account expenses and top-ups. Adjustments are posted on approval and never paid.
+ * Finance for company-account expenses and top-ups. Adjustments and transfers are posted on approval and never paid.
  */
 export function canPay(
   auth: AuthContext,
   e: Pick<Expense, 'requestType' | 'paymentSource' | 'submittedById'>,
 ): boolean {
-  if (e.requestType === 'ADJUSTMENT') return false;
+  if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER') return false;
   if (auth.permissions.has('expense.payment.record')) return true;
   return (
     e.requestType === 'EXPENSE' &&
@@ -590,7 +682,8 @@ function buildWhere(q: Partial<ListQuery>): Prisma.ExpenseWhereInput {
   if (q.status?.length) and.push({ status: { in: q.status as ExpenseStatus[] } });
   if (q.requestType) and.push({ requestType: q.requestType });
   if (q.paymentSource) and.push({ paymentSource: q.paymentSource });
-  if (q.bankAccountId) and.push({ bankAccountId: q.bankAccountId });
+  if (q.bankAccountId)
+    and.push({ OR: [{ bankAccountId: q.bankAccountId }, { fromAccountId: q.bankAccountId }] });
   if (q.scope) and.push({ scope: q.scope });
   if (q.projectId) and.push({ projectId: q.projectId });
   if (q.categoryId)

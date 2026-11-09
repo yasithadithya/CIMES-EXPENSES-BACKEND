@@ -14,7 +14,10 @@ import { isEligible } from '../approvals/engine';
  */
 export async function canViewExpense(
   auth: AuthContext,
-  e: Pick<Expense, 'id' | 'submittedById' | 'status' | 'currentCycle' | 'currentLevel' | 'bankAccountId'>,
+  e: Pick<
+    Expense,
+    'id' | 'submittedById' | 'status' | 'currentCycle' | 'currentLevel' | 'bankAccountId' | 'fromAccountId'
+  >,
 ): Promise<boolean> {
   const p = auth.permissions;
   if (p.has('expense.view.all')) return true;
@@ -23,9 +26,11 @@ export async function canViewExpense(
     (p.has('expense.view.own') || p.has('expense.create') || p.has('account.manage'))
   )
     return true;
-  if (e.bankAccountId) {
+  // Transfers touch two accounts: holders of either side can see them.
+  const accountIds = [e.bankAccountId, e.fromAccountId].filter((x): x is string => !!x);
+  if (accountIds.length) {
     if (p.has('account.view.all') || p.has('account.manage')) return true;
-    if (await isHolder(prisma, e.bankAccountId, auth.user.id)) return true;
+    for (const id of accountIds) if (await isHolder(prisma, id, auth.user.id)) return true;
   }
   if (p.has('expense.payment.record') && (e.status === 'APPROVED' || e.status === 'PAID')) return true;
   if (p.has('expense.approve')) {

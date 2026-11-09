@@ -7,8 +7,11 @@ import * as categories from './service';
 const m = createModuleRouter('/categories', 'Categories');
 
 const appliesTo = z.enum(['PROJECT', 'GENERAL', 'BOTH']);
-/** EXPENSE categories are offered on expenses, ADJUSTMENT on adjustments; a TOP_UP category is used automatically for top-ups. */
-const kind = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT']);
+/**
+ * EXPENSE categories are offered on expenses, ADJUSTMENT on adjustments; a TOP_UP / TRANSFER category is
+ * used automatically for top-ups / transfers.
+ */
+const kind = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER']);
 const code = z
   .string()
   .trim()
