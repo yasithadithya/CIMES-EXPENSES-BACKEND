@@ -241,6 +241,11 @@ m.route({
     /** What left the account, in its currency, when it differs from the request currency (defaults to amount ÷/× rate). */
     accountAmount: moneyInput.nullable().optional(),
     slipFileId: z.string().uuid().nullable().optional(),
+    /**
+     * The bank's fee for this payment, in the paying account's currency. Posted automatically as a linked
+     * "Bank charges" entry on the paying account (no separate approval).
+     */
+    bankCharge: moneyInput.nullable().optional(),
   }),
   response: expenseDetailSchema,
   status: 200,

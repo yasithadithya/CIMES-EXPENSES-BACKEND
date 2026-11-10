@@ -2,6 +2,7 @@ import type { ApproverType, Expense } from '@prisma/client';
 import type { Db, Tx } from '../../../core/db';
 import { BusinessRuleError, ConflictError, ForbiddenError, NotFoundError } from '../../../core/http';
 import { recordAudit, type AuditActor } from '../../audit';
+import { postBankCharge } from '../bankCharges';
 import { generateReference } from '../references/service';
 import { resolveRule } from './resolve';
 
@@ -221,9 +222,12 @@ export async function act(tx: Tx, input: ActInput): Promise<ActResult> {
   } else if (finalApproval) {
     const ref = await generateReference(tx, expense, now);
     referenceNo = ref.referenceNo;
-    // Adjustments and transfers already happened at the bank: final approval posts them to the account(s)
-    // (PAID) on the statement date. Everything else waits for a payment to be recorded.
-    const posted = expense.requestType === 'ADJUSTMENT' || expense.requestType === 'TRANSFER';
+    // Adjustments, transfers and income already happened at the bank: final approval posts them to the
+    // account(s) (PAID) on the statement date. Everything else waits for a payment to be recorded.
+    const posted =
+      expense.requestType === 'ADJUSTMENT' ||
+      expense.requestType === 'TRANSFER' ||
+      expense.requestType === 'INCOME';
     const statementDate = `${expense.expenseDate.toISOString().slice(0, 10)}T12:00:00+05:30`;
     updated = await tx.expense.update({
       where: { id: expense.id },
@@ -235,6 +239,20 @@ export async function act(tx: Tx, input: ActInput): Promise<ActResult> {
         ...(posted ? { paidAt: new Date(statementDate) } : {}),
       },
     });
+    // The bank's fee for a transfer leaves the sending account together with the transfer.
+    if (expense.requestType === 'TRANSFER' && expense.bankCharge && expense.fromAccountId) {
+      const from = await tx.bankAccount.findUniqueOrThrow({ where: { id: expense.fromAccountId } });
+      await postBankCharge(tx, {
+        parent: { id: expense.id, referenceNo },
+        account: from,
+        amount: expense.bankCharge,
+        rate: expense.exchangeRate,
+        expenseDate: expense.expenseDate,
+        paidAt: new Date(statementDate),
+        submittedById: expense.submittedById,
+        actor: input.actor,
+      });
+    }
   } else {
     await tx.expenseApprovalStep.updateMany({
       where: { expenseId: expense.id, cycle: expense.currentCycle, status: 'PENDING' },

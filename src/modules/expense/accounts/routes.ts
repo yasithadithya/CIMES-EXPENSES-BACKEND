@@ -4,6 +4,7 @@ import {
   created,
   dateOnly,
   idParams,
+  moneyInput,
   moneyInputSigned,
   ok,
   queryBoolean,
@@ -15,7 +16,7 @@ import * as accounts from './service';
 const m = createModuleRouter('/accounts', 'Bank accounts');
 
 const accountType = z.enum(['USER', 'COMPANY']);
-const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER']);
+const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER', 'INCOME']);
 const direction = z.enum(['DEBIT', 'CREDIT']);
 
 const holder = z.object({
@@ -37,6 +38,8 @@ export const accountSchema = z.object({
   currency: z.string(),
   openingBalance: z.string(),
   openingDate: z.string(),
+  /** Standard bank charge per transfer / payment, in the account's currency (prefills the charge box). */
+  transferCharge: z.string().nullable(),
   notes: z.string().nullable(),
   isActive: z.boolean(),
   /** True once the account has requests or payments (its currency can no longer change). */
@@ -54,7 +57,7 @@ export const totalsSchema = z.object({
   committed: z.string(),
   /** balance − committed */
   available: z.string(),
-  /** Top-ups and transfers in, pending approval or approved but not yet transferred */
+  /** Top-ups, transfers in and project income, pending approval or approved but not yet transferred */
   incoming: z.string(),
 });
 
@@ -68,6 +71,8 @@ const accountBody = z.object({
   currency: currencySchema.default('LKR'),
   openingBalance: moneyInputSigned.default('0'),
   openingDate: dateOnly,
+  /** Standard bank charge per transfer / payment, in the account's currency (leave empty for none). */
+  transferCharge: moneyInput.nullable().optional(),
   notes: z.string().trim().max(500).nullable().optional(),
 });
 
@@ -86,7 +91,7 @@ m.route({
 m.route({
   method: 'get',
   path: '/options',
-  summary: 'Active accounts for pickers (payments, top-ups, adjustments, transfer destinations)',
+  summary: 'Active accounts for pickers (payments, top-ups, adjustments, transfers, income)',
   // expense.create: staff choose where to transfer money from their own office account.
   access: { any: ['account.manage', 'account.view.all', 'expense.payment.record', 'expense.create'] },
   query: z.object({ type: accountType.optional() }),
@@ -98,6 +103,7 @@ m.route({
       bankName: z.string(),
       accountNumber: z.string(),
       currency: z.string(),
+      transferCharge: z.string().nullable(),
       holders: z.array(z.string()),
     }),
   ),
@@ -155,7 +161,7 @@ m.route({
         submittedBy: z.string(),
         /** In the account's currency (the LKR value for a USD expense from an office account) */
         amount: z.string(),
-        /** True for money expected in (top-ups, transfers received, credits); false for commitments out. */
+        /** True for money expected in (top-ups, transfers and income received, credits); false for commitments out. */
         incoming: z.boolean(),
         createdAt: z.string().datetime(),
       }),

@@ -32,11 +32,16 @@ const CATEGORIES: CategorySeed[] = [
   // Used automatically for top-ups (office account funding).
   { code: 'TOPUP', name: 'Office account top-up', appliesTo: 'GENERAL', kind: 'TOP_UP' },
   // Offered on adjustments (bank statement items not raised in the system).
+  // ADJ-CHG is also used for the automatic bank charges on payments and transfers.
   { code: 'ADJ-CHG', name: 'Bank charges', appliesTo: 'GENERAL', kind: 'ADJUSTMENT' },
   { code: 'ADJ-INT', name: 'Interest', appliesTo: 'GENERAL', kind: 'ADJUSTMENT' },
   { code: 'ADJ-OTH', name: 'Other adjustment', appliesTo: 'GENERAL', kind: 'ADJUSTMENT' },
   // Used automatically for transfers between accounts.
   { code: 'TRF', name: 'Account transfer', appliesTo: 'GENERAL', kind: 'TRANSFER' },
+  // Offered when recording project income (money received for a project).
+  { code: 'INC-INV', name: 'Invoice payment', appliesTo: 'PROJECT', kind: 'INCOME' },
+  { code: 'INC-ADV', name: 'Advance', appliesTo: 'PROJECT', kind: 'INCOME' },
+  { code: 'INC-OTH', name: 'Other income', appliesTo: 'PROJECT', kind: 'INCOME' },
 ];
 
 async function seedCategories(prisma: PrismaClient): Promise<void> {
@@ -75,6 +80,7 @@ async function seedReferenceFormat(prisma: PrismaClient): Promise<void> {
  * - Top-ups → Finance then Director (Finance-raised top-ups go straight to the Director).
  * - Adjustments → Director.
  * - Transfers between accounts → Director (also added to an existing matrix that has no transfer rule).
+ * - Project income → Director (also added to an existing matrix that has no income rule).
  */
 async function seedTransferRule(prisma: PrismaClient, director: string): Promise<void> {
   if ((await prisma.approvalRule.count({ where: { requestType: 'TRANSFER' } })) > 0) return;
@@ -90,10 +96,27 @@ async function seedTransferRule(prisma: PrismaClient, director: string): Promise
   console.log('✓ Approval rule for account transfers');
 }
 
+async function seedIncomeRule(prisma: PrismaClient, director: string): Promise<void> {
+  if ((await prisma.approvalRule.count({ where: { requestType: 'INCOME' } })) > 0) return;
+  await prisma.approvalRule.create({
+    data: {
+      name: 'Project income',
+      requestType: 'INCOME',
+      minAmount: '0',
+      maxAmount: null,
+      levels: { create: [{ levelNo: 1, approverType: 'ROLE', roleId: director, label: 'Director' }] },
+    },
+  });
+  console.log('✓ Approval rule for project income');
+}
+
 async function seedApprovalMatrix(prisma: PrismaClient, roles: Map<string, string>): Promise<void> {
   const directorId = roles.get('Director');
   if ((await prisma.approvalRule.count()) > 0) {
-    if (directorId) await seedTransferRule(prisma, directorId);
+    if (directorId) {
+      await seedTransferRule(prisma, directorId);
+      await seedIncomeRule(prisma, directorId);
+    }
     return;
   }
   const director = roles.get('Director');
@@ -147,6 +170,7 @@ async function seedApprovalMatrix(prisma: PrismaClient, roles: Map<string, strin
   });
   console.log('✓ Sample approval matrix (4 rules)');
   await seedTransferRule(prisma, director);
+  await seedIncomeRule(prisma, director);
 }
 
 async function seedSettings(prisma: PrismaClient): Promise<void> {

@@ -18,7 +18,7 @@ const filters = z.object({
     .refine((v) => !v || v.every((s) => expenseStatus.safeParse(s).success), 'Unknown status'),
   projectId: z.string().uuid().optional(),
   categoryId: z.string().uuid().optional(),
-  requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER']).optional(),
+  requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER', 'INCOME']).optional(),
   paymentSource: z.enum(['USER_ACCOUNT', 'MAIN_ACCOUNT']).optional(),
   bankAccountId: z.string().uuid().optional(),
   scope: z.enum(['PROJECT', 'GENERAL']).optional(),
@@ -340,6 +340,7 @@ const KIND_LABEL = {
   TRANSFER_IN: 'Transfer in',
   TRANSFER_OUT: 'Transfer out',
   EXPENSE: 'Expense',
+  INCOME: 'Project income',
   CREDIT: 'Interest / credit',
   CHARGE: 'Bank charge',
 } as const;
@@ -375,7 +376,16 @@ report(
         account: z.string(),
         accountType: z.enum(['USER', 'COMPANY']),
         currency: z.string(),
-        kind: z.enum(['TOP_UP_IN', 'TOP_UP_OUT', 'TRANSFER_IN', 'TRANSFER_OUT', 'EXPENSE', 'CREDIT', 'CHARGE']),
+        kind: z.enum([
+          'TOP_UP_IN',
+          'TOP_UP_OUT',
+          'TRANSFER_IN',
+          'TRANSFER_OUT',
+          'EXPENSE',
+          'INCOME',
+          'CREDIT',
+          'CHARGE',
+        ]),
         direction: z.enum(['IN', 'OUT']),
         description: z.string(),
         category: z.string(),
@@ -455,6 +465,93 @@ report(
         x.direction === 'IN' ? x.amount : '',
         x.direction === 'OUT' ? x.amount : '',
       ]),
+    ],
+  }),
+);
+
+report(
+  '/income',
+  'Project income: posted money received per project, with the LKR total',
+  z.object({
+    totals: z.object({ count: z.number(), total: z.string() }),
+    rows: z.array(
+      z.object({
+        id: z.string(),
+        referenceNo: z.string().nullable(),
+        date: z.string(),
+        project: z.string().nullable(),
+        projectName: z.string().nullable(),
+        receivedFrom: z.string(),
+        category: z.string(),
+        account: z.string(),
+        description: z.string(),
+        submittedBy: z.string(),
+        amount: z.string(),
+        currency: z.string(),
+        exchangeRate: z.string().nullable(),
+        amountLkr: z.string(),
+      }),
+    ),
+  }),
+  r.income,
+  (d) => ({
+    headers: [
+      'Reference no.',
+      'Date received',
+      'Project code',
+      'Project',
+      'Received from',
+      'Category',
+      'Account',
+      'Description',
+      'Recorded by',
+      'Currency',
+      'Amount',
+      'Rate (LKR per USD)',
+      'Amount (LKR)',
+    ],
+    rows: [
+      ...d.rows.map((x) => [
+        x.referenceNo,
+        x.date,
+        x.project,
+        x.projectName,
+        x.receivedFrom,
+        x.category,
+        x.account,
+        x.description,
+        x.submittedBy,
+        x.currency,
+        x.amount,
+        x.exchangeRate,
+        x.amountLkr,
+      ]),
+      ['Total', '', '', '', '', '', '', '', '', '', '', '', d.totals.total],
+    ],
+  }),
+);
+
+const projectLine = z.object({ income: z.string(), spend: z.string(), net: z.string() });
+report(
+  '/project-summary',
+  'Income vs spend by project (LKR): posted income, approved/paid spend and the difference',
+  z.object({
+    totals: projectLine,
+    rows: z.array(
+      projectLine.extend({
+        projectId: z.string(),
+        code: z.string(),
+        name: z.string(),
+        client: z.string().nullable(),
+      }),
+    ),
+  }),
+  r.projectSummary,
+  (d) => ({
+    headers: ['Project code', 'Project', 'Client', 'Income (LKR)', 'Spend (LKR)', 'Net (LKR)'],
+    rows: [
+      ...d.rows.map((x) => [x.code, x.name, x.client, x.income, x.spend, x.net]),
+      ['Total', '', '', d.totals.income, d.totals.spend, d.totals.net],
     ],
   }),
 );

@@ -19,6 +19,7 @@ import { act, isEligible, snapshotSteps, type ApprovalAction } from '../approval
 import { BASE_CURRENCY, convert, toLkr, type Currency } from '../currency';
 import { formatLkr } from '../format';
 import { canViewExpense } from './access';
+import { buildLines, syncLines, type LineInput } from './lines';
 import type { expenseInput, listAllQuery } from './schemas';
 
 export const EXPENSE_OWNER = 'EXPENSE';
@@ -28,14 +29,27 @@ type ExpenseInput = z.output<typeof expenseInput>;
 type ListQuery = z.output<typeof listAllQuery>;
 
 const accountRefSelect = {
-  select: { id: true, type: true, name: true, bankName: true, accountNumber: true, currency: true },
+  select: {
+    id: true,
+    type: true,
+    name: true,
+    bankName: true,
+    accountNumber: true,
+    currency: true,
+    transferCharge: true,
+  },
 } as const;
+
+function accountRef(a: Prisma.BankAccountGetPayload<typeof accountRefSelect> | null) {
+  return a ? { ...a, transferCharge: a.transferCharge?.toFixed(2) ?? null } : null;
+}
 
 const summaryInclude = {
   project: { select: { id: true, code: true, name: true } },
   bankAccount: accountRefSelect,
   fromAccount: accountRefSelect,
   category: { select: { id: true, code: true, name: true, parent: { select: { name: true } } } },
+  lines: { select: { projectId: true, categoryId: true } },
 } as const satisfies Prisma.ExpenseInclude;
 
 type SummaryRow = Prisma.ExpenseGetPayload<{ include: typeof summaryInclude }>;
@@ -68,8 +82,8 @@ async function toSummaries(rows: SummaryRow[]) {
     id: r.id,
     requestType: r.requestType,
     paymentSource: r.paymentSource,
-    bankAccount: r.bankAccount,
-    fromAccount: r.fromAccount,
+    bankAccount: accountRef(r.bankAccount),
+    fromAccount: accountRef(r.fromAccount),
     toAmount: r.toAmount?.toFixed(2) ?? null,
     adjustmentDirection: r.adjustmentDirection,
     scope: r.scope,
@@ -80,6 +94,9 @@ async function toSummaries(rows: SummaryRow[]) {
       name: r.category.name,
       parentName: r.category.parent?.name ?? null,
     },
+    lineCount: Math.max(r.lines.length, 1),
+    moreProjects: Math.max(new Set(r.lines.map((l) => l.projectId).filter((x) => !!x)).size - 1, 0),
+    moreCategories: Math.max(new Set(r.lines.map((l) => l.categoryId)).size - 1, 0),
     expenseDate: dateOnly(r.expenseDate),
     amount: r.amount.toFixed(2),
     currency: r.currency,
@@ -105,8 +122,12 @@ export type ExpenseSummary = Awaited<ReturnType<typeof toSummaries>>[number];
 
 // ───────────── Validation ─────────────
 
-/** Who may raise each request type: expenses need expense.create; top-ups, adjustments and transfers also allow account.manage (Finance). */
+/**
+ * Who may raise each request type: expenses need expense.create; top-ups, adjustments and transfers also
+ * allow account.manage (Finance). Project income is recorded by account.manage (Finance) only.
+ */
 export function canRaise(auth: AuthContext, requestType: Expense['requestType']): boolean {
+  if (requestType === 'INCOME') return auth.permissions.has('account.manage');
   if (auth.permissions.has('expense.create')) return true;
   return requestType !== 'EXPENSE' && auth.permissions.has('account.manage');
 }
@@ -118,8 +139,10 @@ interface EntryData {
   bankAccountId: string | null;
   fromAccountId: string | null;
   toAmount: Prisma.Decimal | null;
+  bankCharge: Prisma.Decimal | null;
   adjustmentDirection: Expense['adjustmentDirection'];
   scope: Expense['scope'];
+  /** Project / category of the first line. */
   projectId: string | null;
   categoryId: string;
   payeeName: string;
@@ -129,7 +152,7 @@ interface EntryData {
   amountLkr: Prisma.Decimal;
 }
 
-const NOT_A_TRANSFER = { fromAccountId: null, toAmount: null } as const;
+const NOT_A_TRANSFER = { fromAccountId: null, toAmount: null, bankCharge: null } as const;
 
 /**
  * Currency columns for a request. A rate (LKR per 1 USD) is required for non-LKR amounts so approval
@@ -149,29 +172,28 @@ async function validateCategory(
   categoryId: string | null | undefined,
   kind: Expense['requestType'],
   scope: Expense['scope'],
+  /** Field the error is reported on (a line of a split expense has its own). */
+  field = 'categoryId',
 ) {
-  if (!categoryId) throw fieldError('categoryId', 'Choose a category');
+  if (!categoryId) throw fieldError(field, 'Choose a category');
   const category = await tx.expenseCategory.findUnique({
     where: { id: categoryId },
     include: { parent: true },
   });
   if (!category || !category.isActive || (category.parent && !category.parent.isActive)) {
-    throw fieldError('categoryId', 'Category not found or inactive');
+    throw fieldError(field, 'Category not found or inactive');
   }
-  if (category.kind !== kind) throw fieldError('categoryId', 'This category cannot be used here');
+  if (category.kind !== kind) throw fieldError(field, 'This category cannot be used here');
   if (category.appliesTo !== 'BOTH' && category.appliesTo !== scope) {
-    throw fieldError(
-      'categoryId',
-      `This category applies to ${category.appliesTo.toLowerCase()} expenses only`,
-    );
+    throw fieldError(field, `This category applies to ${category.appliesTo.toLowerCase()} expenses only`);
   }
   const children = await tx.expenseCategory.count({ where: { parentId: category.id, isActive: true } });
-  if (children > 0) throw fieldError('categoryId', 'Choose a sub-category');
+  if (children > 0) throw fieldError(field, 'Choose a sub-category');
   return category;
 }
 
 /**
- * Account for a top-up or adjustment: the caller's own office account by default.
+ * Account for a top-up, adjustment or income entry: the caller's own office account by default.
  * Any other account (including a company account) needs account.manage.
  */
 async function resolveTargetAccount(
@@ -204,6 +226,8 @@ function todayColombo(): string {
  * account; account.manage (Finance) can transfer between any two accounts.
  * `amount` is in the sending account's currency. A rate (LKR per 1 USD) is needed when the accounts'
  * currencies differ, or the sender is USD (so the LKR value is known).
+ * `bankCharge` is the bank's fee in the sending account's currency; it is posted as a linked bank charge
+ * on the sending account when the transfer is approved.
  */
 async function validateTransfer(tx: Tx, auth: AuthContext, input: ExpenseInput): Promise<EntryData> {
   const own = await currentAccountOf(tx, auth.user.id);
@@ -253,6 +277,7 @@ async function validateTransfer(tx: Tx, auth: AuthContext, input: ExpenseInput):
     bankAccountId: to.id,
     fromAccountId: from.id,
     toAmount,
+    bankCharge: input.bankCharge ? new Prisma.Decimal(input.bankCharge) : null,
     adjustmentDirection: null,
     scope: 'GENERAL',
     projectId: null,
@@ -262,7 +287,25 @@ async function validateTransfer(tx: Tx, auth: AuthContext, input: ExpenseInput):
   };
 }
 
-async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Promise<EntryData> {
+/** Validated columns plus the request's lines (every request has at least one). */
+async function validateInput(
+  tx: Tx,
+  auth: AuthContext,
+  input: ExpenseInput,
+): Promise<{ data: EntryData; lines: LineInput[] }> {
+  const { lines, ...data } = await validateEntry(tx, auth, input);
+  return {
+    data,
+    // Everything except a split expense has one line mirroring the header.
+    lines: lines ?? [{ projectId: data.projectId, categoryId: data.categoryId, amount: input.amount }],
+  };
+}
+
+async function validateEntry(
+  tx: Tx,
+  auth: AuthContext,
+  input: ExpenseInput,
+): Promise<EntryData & { lines?: LineInput[] }> {
   if (!canRaise(auth, input.requestType))
     throw new ForbiddenError('You are not allowed to raise this request');
 
@@ -319,6 +362,35 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
 
   if (input.requestType === 'TRANSFER') return validateTransfer(tx, auth, input);
 
+  if (input.requestType === 'INCOME') {
+    // Money received for a project. In the receiving account's currency (USD account → USD + rate).
+    if (!input.bankAccountId)
+      throw fieldError('bankAccountId', 'Choose the account that received the money');
+    const account = await resolveTargetAccount(tx, auth, input.bankAccountId, true);
+    if (!input.projectId) throw fieldError('projectId', 'Select the project the money is for');
+    const project = await tx.project.findUnique({ where: { id: input.projectId } });
+    if (!project || !project.isActive) throw fieldError('projectId', 'Project not found or inactive');
+    const category = await validateCategory(tx, input.categoryId, 'INCOME', 'PROJECT');
+    if (input.expenseDate > todayColombo())
+      throw fieldError('expenseDate', 'The date received cannot be in the future');
+    if (input.currency !== account.currency)
+      throw fieldError('currency', `Money received in this account is in ${account.currency}`);
+    return {
+      ...currencyData(input, account.currency as Currency),
+      ...NOT_A_TRANSFER,
+      requestType: 'INCOME',
+      paymentSource: account.type === 'USER' ? 'USER_ACCOUNT' : 'MAIN_ACCOUNT',
+      bankAccountId: account.id,
+      adjustmentDirection: null,
+      scope: 'PROJECT',
+      projectId: project.id,
+      categoryId: category.id,
+      // "Received from": the project's client unless someone else paid.
+      payeeName: input.payeeName?.trim() || project.client?.trim() || project.name,
+      payeeDetails: `${account.name} · ${account.accountNumber}`,
+    };
+  }
+
   // EXPENSE
   if (!input.paymentSource) throw fieldError('paymentSource', 'Choose which account pays');
   let bankAccountId: string | null = null;
@@ -332,14 +404,42 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
     }
     bankAccountId = account.id;
   }
-  if (input.scope === 'PROJECT') {
-    if (!input.projectId) throw fieldError('projectId', 'Select a project');
-    const project = await tx.project.findUnique({ where: { id: input.projectId } });
-    if (!project || !project.isActive) throw fieldError('projectId', 'Project not found or inactive');
-  } else if (input.projectId) {
-    throw fieldError('projectId', 'General expenses cannot have a project');
+  // One expense may be split over several projects and categories. Without `lines`, the header fields
+  // are its single line (and errors are reported on them).
+  const split = !!input.lines?.length;
+  const rawLines = input.lines?.length
+    ? input.lines
+    : [{ projectId: input.projectId, categoryId: input.categoryId, amount: input.amount, note: null }];
+  const at = (i: number, field: string) => (split ? `lines.${i}.${field}` : field);
+  const activeProject = new Map<string, boolean>();
+  const checkedCategories = new Set<string>();
+  const lines: LineInput[] = [];
+  let total = new Prisma.Decimal(0);
+  for (const [i, l] of rawLines.entries()) {
+    let projectId: string | null = null;
+    if (input.scope === 'PROJECT') {
+      if (!l.projectId) throw fieldError(at(i, 'projectId'), 'Select a project');
+      if (!activeProject.has(l.projectId)) {
+        const project = await tx.project.findUnique({ where: { id: l.projectId } });
+        activeProject.set(l.projectId, !!project && project.isActive);
+      }
+      if (!activeProject.get(l.projectId))
+        throw fieldError(at(i, 'projectId'), 'Project not found or inactive');
+      projectId = l.projectId;
+    } else if (l.projectId) {
+      throw fieldError(at(i, 'projectId'), 'General expenses cannot have a project');
+    }
+    if (!l.categoryId || !checkedCategories.has(l.categoryId)) {
+      const category = await validateCategory(tx, l.categoryId, 'EXPENSE', input.scope, at(i, 'categoryId'));
+      checkedCategories.add(category.id);
+    }
+    total = total.plus(l.amount);
+    lines.push({ projectId, categoryId: l.categoryId!, amount: l.amount, note: l.note ?? null });
   }
-  const category = await validateCategory(tx, input.categoryId, 'EXPENSE', input.scope);
+  if (!total.equals(input.amount)) {
+    throw fieldError('amount', `The total must equal the sum of the lines (${total.toFixed(2)})`);
+  }
+  const first = lines[0]!;
   const payeeName = input.payeeName?.trim() ?? '';
   if (payeeName.length < 2) throw fieldError('payeeName', 'Enter the payee');
   return {
@@ -350,30 +450,36 @@ async function validateInput(tx: Tx, auth: AuthContext, input: ExpenseInput): Pr
     bankAccountId,
     adjustmentDirection: null,
     scope: input.scope,
-    projectId: input.scope === 'PROJECT' ? (input.projectId ?? null) : null,
-    categoryId: category.id,
+    // The first line decides the category-specific approval rule and the {CAT} / {PRJ} reference tokens.
+    projectId: first.projectId,
+    categoryId: first.categoryId,
     payeeName,
     payeeDetails: input.payeeDetails || null,
+    lines,
   };
 }
 
 /**
  * Office-account expenses may not exceed the available balance (balance − pending/approved commitments).
  * Office accounts are LKR, so the LKR value is checked (a USD expense uses its rate).
- * Transfers out of an office account are checked the same way.
+ * Transfers out of an office account are checked the same way, including the bank's fee.
  */
 async function assertWithinBalance(
   tx: Tx,
-  e: Pick<Expense, 'requestType' | 'paymentSource' | 'bankAccountId' | 'fromAccountId' | 'amountLkr'>,
+  e: Pick<
+    Expense,
+    'requestType' | 'paymentSource' | 'bankAccountId' | 'fromAccountId' | 'amountLkr' | 'bankCharge'
+  >,
   selfId?: string,
 ): Promise<void> {
   if (e.requestType === 'TRANSFER') {
     if (e.paymentSource !== 'USER_ACCOUNT' || !e.fromAccountId) return;
     const from = await tx.bankAccount.findUniqueOrThrow({ where: { id: e.fromAccountId } });
     const available = await availableBalance(tx, from, selfId);
-    if (e.amountLkr.greaterThan(available)) {
+    // Office accounts are LKR, so the bank's fee is in LKR too.
+    if (e.amountLkr.plus(e.bankCharge ?? 0).greaterThan(available)) {
       throw new BusinessRuleError(
-        `The amount is more than the available balance of ${from.name} (${formatLkr(available)}).`,
+        `The amount${e.bankCharge ? ' and bank charge are' : ' is'} more than the available balance of ${from.name} (${formatLkr(available)}).`,
         { available: available.toFixed(2) },
       );
     }
@@ -390,13 +496,14 @@ async function assertWithinBalance(
   }
 }
 
-function snapshotForAudit(e: Expense) {
+function snapshotForAudit(e: Expense, lines?: LineInput[]) {
   return {
     requestType: e.requestType,
     paymentSource: e.paymentSource,
     bankAccountId: e.bankAccountId,
     fromAccountId: e.fromAccountId,
     toAmount: e.toAmount?.toFixed(2) ?? null,
+    bankCharge: e.bankCharge?.toFixed(2) ?? null,
     adjustmentDirection: e.adjustmentDirection,
     scope: e.scope,
     projectId: e.projectId,
@@ -410,6 +517,16 @@ function snapshotForAudit(e: Expense) {
     payeeName: e.payeeName,
     payeeDetails: e.payeeDetails,
     status: e.status,
+    ...(lines
+      ? {
+          lines: lines.map((l) => ({
+            projectId: l.projectId,
+            categoryId: l.categoryId,
+            amount: new Prisma.Decimal(l.amount).toFixed(2),
+            note: l.note ?? null,
+          })),
+        }
+      : {}),
   };
 }
 
@@ -447,14 +564,16 @@ async function submitInTx(tx: Tx, auth: AuthContext, e: Expense): Promise<Expens
   if (e.status !== 'DRAFT' && e.status !== 'RETURNED')
     throw new BusinessRuleError('Only drafts or returned expenses can be submitted');
   await assertWithinBalance(tx, e, e.id);
-  if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER') {
+  if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER' || e.requestType === 'INCOME') {
     const proofs = await tx.file.count({
       where: { ownerType: EXPENSE_OWNER, ownerId: e.id, status: 'READY' },
     });
-    if (proofs === 0)
+    if (proofs === 0) {
+      const what = { ADJUSTMENT: 'adjustment', TRANSFER: 'transfer', INCOME: 'income' }[e.requestType];
       throw new BusinessRuleError(
-        `Attach proof (bank statement or bank advice) before submitting the ${e.requestType === 'TRANSFER' ? 'transfer' : 'adjustment'}`,
+        `Attach proof (bank statement or bank advice) before submitting the ${what}`,
       );
+    }
   }
   if (e.requestType === 'EXPENSE') {
     // Anything except a part photo counts as a receipt/slip (same rule as the form).
@@ -485,7 +604,7 @@ async function submitInTx(tx: Tx, auth: AuthContext, e: Expense): Promise<Expens
 
 export async function create(auth: AuthContext, input: ExpenseInput & { submit: boolean }) {
   const e = await withTx(async (tx) => {
-    const data = await validateInput(tx, auth, input);
+    const { data, lines } = await validateInput(tx, auth, input);
     const amount = new Prisma.Decimal(input.amount);
     await assertWithinBalance(tx, data);
     const row = await tx.expense.create({
@@ -497,6 +616,7 @@ export async function create(auth: AuthContext, input: ExpenseInput & { submit: 
         submittedById: auth.user.id,
       },
     });
+    await syncLines(tx, row.id, buildLines(lines, data.currency, data.exchangeRate, data.amountLkr));
     await syncAttachments(tx, {
       ownerType: EXPENSE_OWNER,
       ownerId: row.id,
@@ -509,7 +629,7 @@ export async function create(auth: AuthContext, input: ExpenseInput & { submit: 
       action: 'expense.created',
       entityType: 'Expense',
       entityId: row.id,
-      after: snapshotForAudit(row),
+      after: snapshotForAudit(row, lines),
     });
     return input.submit ? submitInTx(tx, auth, row) : row;
   });
@@ -531,15 +651,20 @@ export async function update(auth: AuthContext, id: string, input: ExpenseInput 
         'The request type cannot be changed. Withdraw this one and raise a new request.',
       );
     }
-    const data = await validateInput(tx, auth, input);
+    const { data, lines } = await validateInput(tx, auth, input);
     const amount = new Prisma.Decimal(input.amount);
     await assertWithinBalance(tx, data, e.id);
+    const linesBefore = await tx.expenseLine.findMany({
+      where: { expenseId: id },
+      orderBy: { lineNo: 'asc' },
+    });
     const updated = await bumpVersion(tx, e, {
       ...data,
       expenseDate: new Date(`${input.expenseDate}T00:00:00Z`),
       amount,
       description: input.description,
     });
+    await syncLines(tx, id, buildLines(lines, data.currency, data.exchangeRate, data.amountLkr));
     await syncAttachments(tx, {
       ownerType: EXPENSE_OWNER,
       ownerId: id,
@@ -552,8 +677,8 @@ export async function update(auth: AuthContext, id: string, input: ExpenseInput 
       action: 'expense.updated',
       entityType: 'Expense',
       entityId: id,
-      before: snapshotForAudit(e),
-      after: snapshotForAudit(updated),
+      before: snapshotForAudit(e, linesBefore),
+      after: snapshotForAudit(updated, lines),
     });
   });
   return getDetail(auth, id);
@@ -659,13 +784,14 @@ export async function approvalAction(
 
 /**
  * Who records the payment: the submitter for expenses paid from their office account (Finance may also do it);
- * Finance for company-account expenses and top-ups. Adjustments and transfers are posted on approval and never paid.
+ * Finance for company-account expenses and top-ups. Adjustments, transfers and income are posted on approval and never paid.
  */
 export function canPay(
   auth: AuthContext,
   e: Pick<Expense, 'requestType' | 'paymentSource' | 'submittedById'>,
 ): boolean {
-  if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER') return false;
+  if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER' || e.requestType === 'INCOME')
+    return false;
   if (auth.permissions.has('expense.payment.record')) return true;
   return (
     e.requestType === 'EXPENSE' &&
@@ -685,9 +811,15 @@ function buildWhere(q: Partial<ListQuery>): Prisma.ExpenseWhereInput {
   if (q.bankAccountId)
     and.push({ OR: [{ bankAccountId: q.bankAccountId }, { fromAccountId: q.bankAccountId }] });
   if (q.scope) and.push({ scope: q.scope });
-  if (q.projectId) and.push({ projectId: q.projectId });
-  if (q.categoryId)
-    and.push({ OR: [{ categoryId: q.categoryId }, { category: { parentId: q.categoryId } }] });
+  // A split expense matches when any of its lines does.
+  if (q.projectId) and.push({ lines: { some: { projectId: q.projectId } } });
+  if (q.categoryId) {
+    and.push({
+      lines: {
+        some: { OR: [{ categoryId: q.categoryId }, { category: { parentId: q.categoryId } }] },
+      },
+    });
+  }
   if (q.submittedById) and.push({ submittedById: q.submittedById });
   if (q.from) and.push({ expenseDate: { gte: new Date(`${q.from}T00:00:00Z`) } });
   if (q.to) and.push({ expenseDate: { lte: new Date(`${q.to}T00:00:00Z`) } });
@@ -774,14 +906,20 @@ export async function getDetail(auth: AuthContext, id: string) {
     where: { id },
     include: {
       ...summaryInclude,
-      steps: { orderBy: [{ cycle: 'asc' }, { levelNo: 'asc' }] },
-      payment: {
+      lines: {
+        orderBy: { lineNo: 'asc' },
         include: {
-          bankAccount: {
-            select: { id: true, type: true, name: true, bankName: true, accountNumber: true, currency: true },
-          },
+          project: { select: { id: true, code: true, name: true } },
+          category: { select: { id: true, code: true, name: true, parent: { select: { name: true } } } },
         },
       },
+      bankCharges: {
+        select: { id: true, referenceNo: true, amount: true, currency: true },
+        orderBy: { createdAt: 'asc' },
+      },
+      parent: { select: { id: true, referenceNo: true } },
+      steps: { orderBy: [{ cycle: 'asc' }, { levelNo: 'asc' }] },
+      payment: { include: { bankAccount: accountRefSelect } },
     },
   });
   // 404 (not 403) so IDs of other people's expenses are not confirmed.
@@ -813,6 +951,28 @@ export async function getDetail(auth: AuthContext, id: string) {
     cancelledAt: e.cancelledAt,
     cancelReason: e.cancelReason,
     currentCycle: e.currentCycle,
+    lines: e.lines.map((l) => ({
+      lineNo: l.lineNo,
+      project: l.project,
+      category: {
+        id: l.category.id,
+        code: l.category.code,
+        name: l.category.name,
+        parentName: l.category.parent?.name ?? null,
+      },
+      amount: l.amount.toFixed(2),
+      amountLkr: l.amountLkr.toFixed(2),
+      note: l.note,
+    })),
+    // Only until the transfer is posted; after that the posted charge is in `bankCharges`.
+    bankCharge: e.status === 'PAID' ? null : (e.bankCharge?.toFixed(2) ?? null),
+    bankCharges: e.bankCharges.map((c) => ({
+      id: c.id,
+      referenceNo: c.referenceNo,
+      amount: c.amount.toFixed(2),
+      currency: c.currency,
+    })),
+    parent: e.parent,
     attachments,
     steps: e.steps.map((s) => ({
       id: s.id,
@@ -839,7 +999,7 @@ export async function getDetail(auth: AuthContext, id: string) {
           exchangeRate: e.payment.exchangeRate?.toFixed(4) ?? null,
           amountLkr: e.payment.amountLkr.toFixed(2),
           slipFileId: e.payment.slipFileId,
-          bankAccount: e.payment.bankAccount,
+          bankAccount: accountRef(e.payment.bankAccount),
           recordedBy: users.get(e.payment.recordedById) ?? {
             id: e.payment.recordedById,
             fullName: 'Unknown',
