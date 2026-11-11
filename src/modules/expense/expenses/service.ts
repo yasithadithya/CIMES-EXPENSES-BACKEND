@@ -189,7 +189,9 @@ async function validateCategory(
   if (!category || !category.isActive || (category.parent && !category.parent.isActive)) {
     throw fieldError(field, 'Category not found or inactive');
   }
-  if (category.kind !== kind) throw fieldError(field, 'This category cannot be used here');
+  // Asset-purchase categories are raised on ordinary expense requests.
+  const usable = category.kind === kind || (kind === 'EXPENSE' && category.kind === 'ASSET_PURCHASE');
+  if (!usable) throw fieldError(field, 'This category cannot be used here');
   if (category.appliesTo !== 'BOTH' && category.appliesTo !== scope) {
     throw fieldError(field, `This category applies to ${category.appliesTo.toLowerCase()} expenses only`);
   }
@@ -400,30 +402,13 @@ async function validateEntry(
   }
 
   // EXPENSE
-  let paymentSource = input.paymentSource;
+  // Desktop entry (expense.create.anyAccount) names no account: Finance chooses the paying account
+  // (office or company) when it records the payment.
+  const desktopEntry = auth.permissions.has('expense.create.anyAccount') && !auth.permissions.has('expense.create');
+  const paymentSource = desktopEntry ? 'MAIN_ACCOUNT' : input.paymentSource;
   let bankAccountId: string | null = null;
-  let payFromAccountId: string | null = null;
-  if (input.bankAccountId) {
-    // Desktop entry: any active account pays. An office account works like the holder's own expense
-    // (balance check, the person who raised it records the payment); a company account is paid by Finance.
-    if (!auth.permissions.has('expense.create.anyAccount'))
-      throw new ForbiddenError('You can only pay from your own office account or the company account');
-    const account = await tx.bankAccount.findUnique({ where: { id: input.bankAccountId } });
-    if (!account || !account.isActive) throw fieldError('bankAccountId', 'Account not found or inactive');
-    if (account.type === 'USER') {
-      paymentSource = 'USER_ACCOUNT';
-      bankAccountId = account.id;
-    } else {
-      paymentSource = 'MAIN_ACCOUNT';
-      payFromAccountId = account.id;
-    }
-  } else if (!paymentSource) {
-    throw fieldError(
-      'paymentSource',
-      auth.permissions.has('expense.create.anyAccount')
-        ? 'Choose the account that pays'
-        : 'Choose which account pays',
-    );
+  if (!paymentSource) {
+    throw fieldError('paymentSource', 'Choose which account pays');
   } else if (paymentSource === 'USER_ACCOUNT') {
     const account = await currentAccountOf(tx, auth.user.id);
     if (!account || !account.isActive) {
@@ -478,7 +463,7 @@ async function validateEntry(
     requestType: 'EXPENSE',
     paymentSource,
     bankAccountId,
-    payFromAccountId,
+    payFromAccountId: null,
     adjustmentDirection: null,
     scope: input.scope,
     // The first line decides the category-specific approval rule and the {CAT} / {PRJ} reference tokens.

@@ -13,26 +13,26 @@ const prisma = new PrismaClient();
 
 const SYSTEM_ROLES: { name: string; description: string; permissions: readonly PermissionKey[] }[] = [
   { name: 'Super Admin', description: 'Full access to every module', permissions: ALL_PERMISSION_KEYS },
-  {
-    name: 'Director',
-    description: 'Approves expenses, views all expenses, reports and the director dashboard',
-    permissions: ['expense.approve', 'expense.view.all', 'expense.view.own', 'expense.reports.view', 'dashboard.director.view', 'account.view.all'],
-  },
-  {
-    name: 'Finance',
-    description: 'Records payments, manages bank accounts and top-ups, views all expenses and reports, approves',
-    permissions: [
-      'expense.payment.record',
-      'expense.view.all',
-      'expense.view.own',
-      'expense.reports.view',
-      'expense.approve',
-      'account.manage',
-      'account.view.all',
-    ],
-  },
-  { name: 'Approver', description: 'Approves expenses routed to them', permissions: ['expense.approve', 'expense.view.own'] },
-  { name: 'Staff', description: 'Raises and tracks own expenses', permissions: ['expense.create', 'expense.view.own'] },
+  // {
+  //   name: 'Director',
+  //   description: 'Approves expenses, views all expenses, reports and the director dashboard',
+  //   permissions: ['expense.approve', 'expense.view.all', 'expense.view.own', 'expense.reports.view', 'dashboard.director.view', 'account.view.all'],
+  // },
+  // {
+  //   name: 'Finance',
+  //   description: 'Records payments, manages bank accounts and top-ups, views all expenses and reports, approves',
+  //   permissions: [
+  //     'expense.payment.record',
+  //     'expense.view.all',
+  //     'expense.view.own',
+  //     'expense.reports.view',
+  //     'expense.approve',
+  //     'account.manage',
+  //     'account.view.all',
+  //   ],
+  // },
+//  { name: 'Approver', description: 'Approves expenses routed to them', permissions: ['expense.approve', 'expense.view.own'] },
+  //{ name: 'Staff', description: 'Raises and tracks own expenses', permissions: ['expense.create', 'expense.view.own'] },
   {
     name: 'Expense Officer',
     description: 'Raises expenses on the desktop, paid from any office or company bank account',
@@ -67,43 +67,43 @@ async function seedRoles(): Promise<Map<string, string>> {
   return ids;
 }
 
-async function seedAdmin(superAdminRoleId: string): Promise<void> {
-  const username = process.env.SEED_ADMIN_USERNAME?.trim().toLowerCase();
-  const email = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
-  const password = process.env.SEED_ADMIN_PASSWORD;
-  if (!username || !email || !password) {
-    console.warn('⚠ SEED_ADMIN_* not set; skipping admin user');
-    return;
-  }
-  const existing = await prisma.user.findFirst({ where: { OR: [{ username }, { email }] } });
-  if (existing) {
-    await prisma.userRole.upsert({
-      where: { userId_roleId: { userId: existing.id, roleId: superAdminRoleId } },
-      create: { userId: existing.id, roleId: superAdminRoleId },
-      update: {},
-    });
-    console.log(`✓ Admin user "${existing.username}" already exists`);
-    return;
-  }
-  await prisma.user.create({
-    data: {
-      username,
-      email,
-      fullName: 'System Administrator',
-      passwordHash: await hash(password),
-      mustChangePassword: true,
-      roles: { create: { roleId: superAdminRoleId } },
-    },
-  });
-  console.log(`✓ Created admin user "${username}" (must change password on first login)`);
-}
+// async function seedAdmin(superAdminRoleId: string): Promise<void> {
+//   const username = process.env.SEED_ADMIN_USERNAME?.trim().toLowerCase();
+//   const email = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
+//   const password = process.env.SEED_ADMIN_PASSWORD;
+//   if (!username || !email || !password) {
+//     console.warn('⚠ SEED_ADMIN_* not set; skipping admin user');
+//     return;
+//   }
+//   const existing = await prisma.user.findFirst({ where: { OR: [{ username }, { email }] } });
+//   if (existing) {
+//     await prisma.userRole.upsert({
+//       where: { userId_roleId: { userId: existing.id, roleId: superAdminRoleId } },
+//       create: { userId: existing.id, roleId: superAdminRoleId },
+//       update: {},
+//     });
+//     console.log(`✓ Admin user "${existing.username}" already exists`);
+//     return;
+//   }
+//   await prisma.user.create({
+//     data: {
+//       username,
+//       email,
+//       fullName: 'System Administrator',
+//       passwordHash: await hash(password),
+//       mustChangePassword: true,
+//       roles: { create: { roleId: superAdminRoleId } },
+//     },
+//   });
+//   console.log(`✓ Created admin user "${username}" (must change password on first login)`);
+// }
 
 async function main(): Promise<void> {
   await syncPermissions(prisma);
   console.log(`✓ Synced ${ALL_PERMISSION_KEYS.length} permissions`);
   const roles = await seedRoles();
   console.log(`✓ System roles: ${[...roles.keys()].join(', ')}`);
-  await seedAdmin(roles.get('Super Admin') as string);
+  //await seedAdmin(roles.get('Super Admin') as string);
   await seedExpenseData(prisma, roles);
 }
 

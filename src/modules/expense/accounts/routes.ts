@@ -113,7 +113,7 @@ m.route({
       currency: z.string(),
       transferCharge: z.string().nullable(),
       holders: z.array(z.string()),
-      /** Office accounts, for desktop expense entry / Finance only: what can still be spent. */
+      /** Office accounts, for Finance only: what can still be spent. */
       available: z.string().nullable(),
     }),
   ),

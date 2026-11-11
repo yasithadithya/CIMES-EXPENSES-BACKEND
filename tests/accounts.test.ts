@@ -128,16 +128,17 @@ describe('office-account expenses', () => {
     await createExpense(auth, { ...own('4000'), submit: true });
   });
 
-  it('is paid by the submitter, stays out of the Finance queue and reduces the balance when paid', async () => {
+  it('is paid by the submitter (Finance sees it too) and reduces the balance when paid', async () => {
     const auth = await authFor(f.staff.id);
     let e = await createExpense(auth, { ...own('2500'), submit: true });
     e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
     expect(e.status).toBe('APPROVED');
     expect(e.can.pay).toBe(false); // the director cannot pay it
     expect((await expenses.getDetail(auth, e.id)).can.pay).toBe(true);
+    // Finance can also pay it, from any account.
     expect(
       (await unpaid({ dateBasis: 'approvedAt' }, { financeQueue: true })).map((r) => r.id),
-    ).not.toContain(e.id);
+    ).toContain(e.id);
     await recordPayment(auth, e.id, {
       version: e.version,
       paidAt: new Date().toISOString(),

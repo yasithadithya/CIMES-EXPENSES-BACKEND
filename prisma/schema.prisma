@@ -249,6 +249,8 @@ enum CategoryKind {
   ADJUSTMENT
   TRANSFER
   INCOME
+  /// Purchase of assets: raised on expense requests like EXPENSE, tagged separately.
+  ASSET_PURCHASE
 }
 
 enum ExpenseScope {

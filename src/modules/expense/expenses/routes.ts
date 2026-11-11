@@ -61,7 +61,7 @@ m.route({
 m.route({
   method: 'get',
   path: '/awaiting-payment',
-  summary: 'Approved company-account expenses and top-ups not yet paid (oldest first, with age)',
+  summary: 'Approved expenses (office and company account) and top-ups not yet paid (oldest first, with age)',
   access: { all: ['expense.payment.record'] },
   query: z.object({ q: z.string().trim().max(100).optional() }),
   response: z.array(
