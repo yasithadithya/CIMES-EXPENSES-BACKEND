@@ -28,6 +28,9 @@ function summary(e: Loaded): string {
   if (e.requestType === 'TRANSFER') {
     return `Transfer ${formatWithLkr(e)} · ${e.fromAccount?.name ?? '?'} → ${e.bankAccount?.name ?? '?'}`;
   }
+  if (e.requestType === 'INCOME') {
+    return `Income ${formatWithLkr(e)}${e.project ? ` · ${e.project.code}` : ''} · from ${e.payeeName}`;
+  }
   if (e.requestType !== 'EXPENSE') {
     const acct = e.bankAccount ? ` · ${e.bankAccount.name}` : '';
     return `${REQUEST_TYPE_LABEL[e.requestType]} ${formatWithLkr(e)}${acct}`;
@@ -120,11 +123,11 @@ export function registerExpenseNotifications(): void {
     const e = await load(expenseId);
     if (!e) return;
 
-    if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER') {
+    if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER' || e.requestType === 'INCOME') {
       const transfer = e.requestType === 'TRANSFER';
       await notify([e.submittedById, ...(await accountHolders(e, e.submittedById))], {
         type: 'expense.approved',
-        title: `${transfer ? 'Transfer' : 'Adjustment'} approved · ${referenceNo}`,
+        title: `${label(e)} approved · ${referenceNo}`,
         body: `${summary(e)} was approved and posted to ${transfer ? 'both accounts' : 'the account'}.`,
         link: `/m/expenses/${e.id}`,
       });

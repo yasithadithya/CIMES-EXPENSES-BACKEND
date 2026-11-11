@@ -24,7 +24,7 @@ m.route({
   method: 'get',
   path: '/mine',
   summary: "List the caller's own expenses",
-  access: { any: ['expense.view.own', 'expense.create'] },
+  access: { any: ['expense.view.own', 'expense.create', 'expense.create.anyAccount'] },
   query: listMineQuery,
   response: expenseSummarySchema,
   paginated: true,
@@ -38,7 +38,7 @@ m.route({
   method: 'get',
   path: '/mine/summary',
   summary: "Counts and totals of the caller's own expenses by status",
-  access: { any: ['expense.view.own', 'expense.create'] },
+  access: { any: ['expense.view.own', 'expense.create', 'expense.create.anyAccount'] },
   response: z.array(z.object({ status: expenseStatus, count: z.number().int(), total: z.string() })),
   handler: async ({ res, auth }) => ok(res, await expenses.mySummary(auth.user.id)),
 });
@@ -106,6 +106,7 @@ m.route({
       'expense.view.own',
       'expense.view.all',
       'expense.create',
+      'expense.create.anyAccount',
       'expense.approve',
       'expense.payment.record',
       'account.manage',
@@ -121,7 +122,7 @@ m.route({
   method: 'post',
   path: '/',
   summary: 'Create a draft expense (optionally submit immediately)',
-  access: { any: ['expense.create', 'account.manage'] },
+  access: { any: ['expense.create', 'expense.create.anyAccount', 'account.manage'] },
   body: createExpenseBody,
   response: expenseDetailSchema,
   handler: async ({ res, body, auth }) => created(res, await expenses.create(auth, body)),
@@ -131,7 +132,7 @@ m.route({
   method: 'put',
   path: '/:id',
   summary: 'Edit a DRAFT or RETURNED expense (submitter only)',
-  access: { any: ['expense.create', 'account.manage'] },
+  access: { any: ['expense.create', 'expense.create.anyAccount', 'account.manage'] },
   params: idParams,
   body: updateExpenseBody,
   response: expenseDetailSchema,
@@ -142,7 +143,7 @@ m.route({
   method: 'post',
   path: '/:id/submit',
   summary: 'Submit (or resubmit after RETURNED) for approval',
-  access: { any: ['expense.create', 'account.manage'] },
+  access: { any: ['expense.create', 'expense.create.anyAccount', 'account.manage'] },
   params: idParams,
   body: versionBody,
   response: expenseDetailSchema,
@@ -155,7 +156,7 @@ m.route({
   method: 'post',
   path: '/:id/withdraw',
   summary: 'Withdraw own DRAFT or RETURNED expense (→ CANCELLED)',
-  access: { any: ['expense.create', 'account.manage'] },
+  access: { any: ['expense.create', 'expense.create.anyAccount', 'account.manage'] },
   params: idParams,
   body: versionBody,
   response: expenseDetailSchema,
@@ -221,7 +222,7 @@ m.route({
   path: '/:id/payment',
   summary:
     'Record the payment of an APPROVED expense or top-up (→ PAID). Office-account expenses: the submitter.',
-  access: { any: ['expense.payment.record', 'expense.create'] },
+  access: { any: ['expense.payment.record', 'expense.create', 'expense.create.anyAccount'] },
   params: idParams,
   body: z.object({
     version: z.number().int().min(0),
@@ -241,6 +242,11 @@ m.route({
     /** What left the account, in its currency, when it differs from the request currency (defaults to amount ÷/× rate). */
     accountAmount: moneyInput.nullable().optional(),
     slipFileId: z.string().uuid().nullable().optional(),
+    /**
+     * The bank's fee for this payment, in the paying account's currency. Posted automatically as a linked
+     * "Bank charges" entry on the paying account (no separate approval).
+     */
+    bankCharge: moneyInput.nullable().optional(),
   }),
   response: expenseDetailSchema,
   status: 200,

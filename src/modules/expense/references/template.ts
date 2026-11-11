@@ -1,10 +1,10 @@
 /**
  * Reference number templates. Tokens:
  *   {YYYY} {YY} {MM}  approval date (Asia/Colombo)
- *   {TYPE}            EXP | TOP | ADJ | TRF
+ *   {TYPE}            EXP | TOP | ADJ | TRF | INC
  *   {SCOPE}           PRJ | GEN
- *   {CAT}             category code
- *   {PRJ}             project code (GEN for general expenses)
+ *   {CAT}             category code (of the first line when a request is split)
+ *   {PRJ}             project code (GEN for general expenses; the first line's project when split)
  *   {SEQ:n}           zero-padded sequence, n = 1..10, required exactly once
  */
 
@@ -12,11 +12,17 @@ const TOKEN_RE = /\{([A-Z]+)(?::(\d+))?\}/g;
 const SIMPLE_TOKENS = new Set(['YYYY', 'YY', 'MM', 'TYPE', 'SCOPE', 'CAT', 'PRJ']);
 export const SEQ_PLACEHOLDER = '{SEQ}';
 
-const TYPE_CODE = { EXPENSE: 'EXP', TOP_UP: 'TOP', ADJUSTMENT: 'ADJ', TRANSFER: 'TRF' } as const;
+const TYPE_CODE = {
+  EXPENSE: 'EXP',
+  TOP_UP: 'TOP',
+  ADJUSTMENT: 'ADJ',
+  TRANSFER: 'TRF',
+  INCOME: 'INC',
+} as const;
 
 export interface TemplateContext {
   date: Date;
-  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | 'INCOME';
   scope: 'PROJECT' | 'GENERAL';
   categoryCode: string;
   projectCode?: string | null;

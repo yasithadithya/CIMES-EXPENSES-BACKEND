@@ -11,10 +11,20 @@ import {
 } from '../../../core/http';
 import { actorFrom, recordAudit } from '../../audit';
 import { syncAttachments } from '../../files';
+import { postBankCharge } from '../bankCharges';
 import { BASE_CURRENCY, convert, needsRate, rateRequired, toLkr } from '../currency';
+import { relkrLines } from '../expenses/lines';
 import { canPay } from '../expenses/service';
 
 export const PAYMENT_OWNER = 'PAYMENT';
+
+// Several round trips (payment, lines, bank charge, reference number): allow more than the 5 s default.
+const TX_OPTIONS = { timeout: 20_000, maxWait: 10_000 };
+
+/** Colombo calendar day (YYYY-MM-DD) of a timestamp. */
+function colomboDay(d: Date): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(d);
+}
 
 export interface PaymentInput {
   version: number;
@@ -29,6 +39,11 @@ export interface PaymentInput {
   /** What left the account in its own currency, if the payer wants to match the bank statement to the cent. */
   accountAmount?: string | null;
   slipFileId?: string | null;
+  /**
+   * The bank's fee for this payment, in the paying account's currency. Posted as a linked "Bank charges"
+   * money-out entry on the paying account, together with the payment.
+   */
+  bankCharge?: string | null;
 }
 
 /**
@@ -37,7 +52,9 @@ export interface PaymentInput {
  * - Company-account expense / top-up: Finance chooses the company account it was paid from.
  * Currency: the payment is stored in the paying account's currency. When it differs from the request
  * currency (e.g. an LKR top-up sent from a USD account) the rate converts it. For USD requests the
- * actual rate also replaces the request's estimate, so its LKR value matches the bank.
+ * actual rate also replaces the request's estimate, so its LKR value matches the bank (the request's
+ * lines are re-based to the new LKR value).
+ * A bank charge, when given, is posted on the paying account as a linked debit adjustment.
  */
 export async function recordPayment(
   auth: AuthContext,
@@ -47,10 +64,12 @@ export async function recordPayment(
   await prisma.$transaction(async (tx) => {
     const e = await tx.expense.findUnique({ where: { id: expenseId } });
     if (!e) throw new NotFoundError('Expense not found');
-    if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER')
-      throw new BusinessRuleError(
-        `${e.requestType === 'TRANSFER' ? 'Transfers' : 'Adjustments'} are posted when approved; there is no payment to record`,
-      );
+    if (e.requestType === 'ADJUSTMENT' || e.requestType === 'TRANSFER' || e.requestType === 'INCOME') {
+      const what = { ADJUSTMENT: 'Adjustments', TRANSFER: 'Transfers', INCOME: 'Income entries' }[
+        e.requestType
+      ];
+      throw new BusinessRuleError(`${what} are posted when approved; there is no payment to record`);
+    }
     if (e.status !== 'APPROVED') throw new BusinessRuleError('Only approved requests can be paid');
     if (!canPay(auth, e)) throw new ForbiddenError('You are not allowed to record this payment');
     if (e.version !== input.version)
@@ -63,7 +82,8 @@ export async function recordPayment(
       throw fieldError('paidAt', 'Payment date cannot be in the future');
 
     const fromOfficeAccount = e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT';
-    const accountId = fromOfficeAccount ? e.bankAccountId : input.bankAccountId;
+    // A company-account expense raised on the desktop names the account that pays it.
+    const accountId = fromOfficeAccount ? e.bankAccountId : (e.payFromAccountId ?? input.bankAccountId);
     if (!accountId) throw fieldError('bankAccountId', 'Choose the company account the payment was made from');
     const account = await tx.bankAccount.findUnique({ where: { id: accountId } });
     if (!account) throw fieldError('bankAccountId', 'Account not found');
@@ -99,6 +119,9 @@ export async function recordPayment(
     });
     if (bumped.count !== 1)
       throw new ConflictError('This expense was changed elsewhere. Refresh and try again.');
+    // The request's LKR value moved to the actual rate: its lines follow, still summing to it.
+    if (e.currency !== BASE_CURRENCY && rate)
+      await relkrLines(tx, { id: e.id, currency: e.currency, exchangeRate: rate, amountLkr });
 
     const payment = await tx.payment.create({
       data: {
@@ -125,6 +148,18 @@ export async function recordPayment(
         kinds: ['PAYMENT_SLIP'],
       });
     }
+    const charge = input.bankCharge
+      ? await postBankCharge(tx, {
+          parent: e,
+          account,
+          amount: input.bankCharge,
+          rate,
+          expenseDate: new Date(`${colomboDay(paidAt)}T00:00:00Z`),
+          paidAt,
+          submittedById: auth.user.id,
+          actor: actorFrom(auth),
+        })
+      : null;
     await recordAudit(tx, {
       ...actorFrom(auth),
       action: 'expense.paid',
@@ -148,8 +183,11 @@ export async function recordPayment(
         currency: payment.currency,
         exchangeRate: rate?.toFixed(4) ?? null,
         amountLkr: amountLkr.toFixed(2),
+        ...(charge
+          ? { bankCharge: charge.amount.toFixed(2), bankChargeReferenceNo: charge.referenceNo }
+          : {}),
       },
     });
-  });
+  }, TX_OPTIONS);
   events.emit('expense.paid', { expenseId, actorId: auth.user.id });
 }

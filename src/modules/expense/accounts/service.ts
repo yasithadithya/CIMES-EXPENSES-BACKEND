@@ -11,13 +11,17 @@ import { BASE_CURRENCY, type Currency } from '../currency';
  * Balance of an account = opening balance
  *   + paid top-ups received − paid expenses − posted debit adjustments + posted credit adjustments
  *   − payments made from it (company accounts: company-account expenses and top-ups sent to office accounts)
- *   + posted transfers received (toAmount) − posted transfers sent (amount).
- * "Committed" = expenses, debit adjustments and transfers out still pending approval or approved but not yet paid.
+ *   + posted transfers received (toAmount) − posted transfers sent (amount)
+ *   + posted project income received.
+ * Automatic bank charges (on payments and transfers) are ordinary posted debit adjustments.
+ * "Committed" = expenses, debit adjustments and transfers out (with their bank charge) still pending approval
+ * or approved but not yet paid.
  * Available = balance − committed (what a new expense is checked against).
  *
  * All figures are in the account's own currency. Office accounts are LKR, so their entries count at
  * Expense.amountLkr (a USD expense uses its rate). Entries posted directly to a USD company account are
- * adjustments, which are always in the account's currency. Payments are stored in the paying account's currency.
+ * adjustments and income, which are always in the account's currency. Payments are stored in the paying
+ * account's currency.
  */
 
 const ZERO = new Prisma.Decimal(0);
@@ -77,6 +81,7 @@ function toDto(a: AccountRow) {
     currency: a.currency,
     openingBalance: a.openingBalance.toFixed(2),
     openingDate: a.openingDate.toISOString().slice(0, 10),
+    transferCharge: a.transferCharge?.toFixed(2) ?? null,
     notes: a.notes,
     isActive: a.isActive,
     inUse: usage(a) > 0,
@@ -133,11 +138,12 @@ export async function computeTotals(db: Db, accounts: AccountRef[], excludeExpen
     const isCredit =
       g.requestType === 'TOP_UP' ||
       g.requestType === 'TRANSFER' ||
+      g.requestType === 'INCOME' ||
       (g.requestType === 'ADJUSTMENT' && g.adjustmentDirection === 'CREDIT');
     if (g.status === 'PAID') {
       t.balance = isCredit ? t.balance.plus(sum) : t.balance.minus(sum);
     } else if (isCredit) {
-      if (g.requestType === 'TOP_UP' || g.requestType === 'TRANSFER') t.incoming = t.incoming.plus(sum);
+      if (g.requestType !== 'ADJUSTMENT') t.incoming = t.incoming.plus(sum);
     } else {
       t.committed = t.committed.plus(sum);
     }
@@ -151,14 +157,15 @@ export async function computeTotals(db: Db, accounts: AccountRef[], excludeExpen
       status: { in: ['PAID', ...OPEN] },
       ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}),
     },
-    _sum: { amount: true },
+    _sum: { amount: true, bankCharge: true },
   });
   for (const g of sent) {
     const t = g.fromAccountId ? result.get(g.fromAccountId) : undefined;
     if (!t) continue;
     const sum = g._sum.amount ?? ZERO;
     if (g.status === 'PAID') t.balance = t.balance.minus(sum);
-    else t.committed = t.committed.plus(sum);
+    // Until it is posted, the bank's fee is committed with the transfer (afterwards it is its own posted entry).
+    else t.committed = t.committed.plus(sum).plus(g._sum.bankCharge ?? ZERO);
   }
   const paidOut = await db.payment.groupBy({
     by: ['bankAccountId'],
@@ -220,19 +227,25 @@ export async function list(filter: { type?: BankAccountType; isActive?: boolean 
 }
 
 /** Compact list for pickers (active accounts only). */
-export async function options(type?: BankAccountType) {
+export async function options(type?: BankAccountType, auth?: AuthContext) {
   const rows = await prisma.bankAccount.findMany({
     where: { isActive: true, ...(type ? { type } : {}) },
     include: holderInclude,
     orderBy: [{ type: 'asc' }, { name: 'asc' }],
   });
+  // Balances of other people's office accounts are shown only to desktop expense entry and Finance.
+  const withBalance = !!auth && (canSeeAll(auth) || auth.permissions.has('expense.create.anyAccount'));
+  const userAccounts = withBalance ? rows.filter((r) => r.type === 'USER') : [];
+  const totals = await computeTotals(prisma, userAccounts);
   return rows.map((r) => ({
+    available: withBalance && r.type === 'USER' ? totalsDto(r, totals.get(r.id)).available : null,
     id: r.id,
     type: r.type,
     name: r.name,
     bankName: r.bankName,
     accountNumber: r.accountNumber,
     currency: r.currency,
+    transferCharge: r.transferCharge?.toFixed(2) ?? null,
     holders: r.assignments.map((x) => x.user.fullName),
   }));
 }
@@ -251,7 +264,7 @@ export async function mine(userId: string) {
 /**
  * Account summary + ledger for holders and for account.view.all / account.manage.
  * Office accounts: top-ups received, expenses and adjustments. Company accounts: adjustments, plus the
- * company-account expenses and top-ups paid from them.
+ * company-account expenses and top-ups paid from them. Both: transfers and project income received.
  */
 export async function detail(auth: AuthContext, id: string) {
   const a = await prisma.bankAccount.findUnique({ where: { id }, include: holderInclude });
@@ -304,12 +317,14 @@ export async function detail(auth: AuthContext, id: string) {
   const entries = posted.map((e) => {
     // A top-up is money in for the office account it went to, money out for the company account it was paid from.
     // A transfer is money in for the receiving account (bankAccountId), money out for the sender (fromAccountId).
+    // Project income is money in for the account that received it.
     const own = e.bankAccountId === id;
     const isTransfer = e.requestType === 'TRANSFER';
     const credit =
       own &&
       (e.requestType === 'TOP_UP' ||
         isTransfer ||
+        e.requestType === 'INCOME' ||
         (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT'));
     // Entries posted to this account use its currency; payments made from it use the payment amount (already in
     // its currency). Transfers: the sender's amount, or what the receiver got (toAmount).
@@ -324,7 +339,11 @@ export async function detail(auth: AuthContext, id: string) {
     // The other side of a cross-currency transfer, shown as the "original" amount.
     const transferOther =
       isTransfer && own && e.currency !== a.currency
-        ? { amount: e.amount.toFixed(2), currency: e.currency, exchangeRate: e.exchangeRate?.toFixed(4) ?? null }
+        ? {
+            amount: e.amount.toFixed(2),
+            currency: e.currency,
+            exchangeRate: e.exchangeRate?.toFixed(4) ?? null,
+          }
         : null;
     return {
       id: e.id,
@@ -371,10 +390,13 @@ export async function detail(auth: AuthContext, id: string) {
         category: e.category.name,
         description: isTransfer ? transferText(e) : e.description,
         submittedBy: names.get(e.submittedById) ?? 'Unknown',
-        amount: (isTransfer ? (own ? (e.toAmount ?? e.amount) : e.amount) : inAccountCurrency(a, e)).toFixed(2),
-        /** Money expected in (top-ups and transfers received) rather than committed out. */
+        amount: (isTransfer ? (own ? (e.toAmount ?? e.amount) : e.amount) : inAccountCurrency(a, e)).toFixed(
+          2,
+        ),
+        /** Money expected in (top-ups, transfers and income received) rather than committed out. */
         incoming:
           e.requestType === 'TOP_UP' ||
+          e.requestType === 'INCOME' ||
           (isTransfer && own) ||
           (e.requestType === 'ADJUSTMENT' && e.adjustmentDirection === 'CREDIT'),
         createdAt: e.createdAt,
@@ -395,6 +417,8 @@ export interface AccountInput {
   currency: Currency;
   openingBalance: string;
   openingDate: string;
+  /** Standard bank charge per transfer / payment, in the account's currency. */
+  transferCharge?: string | null;
   notes?: string | null;
 }
 
@@ -414,6 +438,7 @@ function data(input: Omit<AccountInput, 'type'>) {
     currency: input.currency,
     openingBalance: new Prisma.Decimal(input.openingBalance),
     openingDate: new Date(`${input.openingDate}T00:00:00Z`),
+    transferCharge: input.transferCharge ? new Prisma.Decimal(input.transferCharge) : null,
     notes: input.notes || null,
   };
 }

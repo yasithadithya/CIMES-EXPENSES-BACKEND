@@ -12,7 +12,7 @@ export const expenseStatus = z.enum([
   'REJECTED',
   'CANCELLED',
 ]);
-export const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER']);
+export const requestType = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER', 'INCOME']);
 export const paymentSource = z.enum(['USER_ACCOUNT', 'MAIN_ACCOUNT']);
 export const adjustmentDirection = z.enum(['DEBIT', 'CREDIT']);
 export const expenseScope = z.enum(['PROJECT', 'GENERAL']);
@@ -20,14 +20,30 @@ export const expenseScope = z.enum(['PROJECT', 'GENERAL']);
 /**
  * One input for all request types (checked per type in the service):
  * - EXPENSE: paymentSource, scope/project, category, payee required. USER_ACCOUNT uses the caller's office account.
+ *   With expense.create.anyAccount (desktop entry), `bankAccountId` names any active account instead: an office
+ *   account sets USER_ACCOUNT on that account, a company account sets MAIN_ACCOUNT paid from that account.
+ *   `lines` splits it over several projects / categories (one receipt, approval, reference no. and payment);
+ *   `amount` must equal the sum of the lines. Without `lines`, projectId / categoryId / amount are the single line.
  * - TOP_UP: bankAccountId = office account to top up (defaults to the caller's own). Category is assigned automatically.
  * - ADJUSTMENT: bankAccountId (defaults to the caller's own), adjustmentDirection, category, proof attachment.
  * - TRANSFER: fromAccountId (defaults to the caller's own office account) → bankAccountId (receiving account),
  *   transfer date, proof attachment. Category is assigned automatically. Posted on final approval.
- * Currency: EXPENSE may be LKR or USD; TOP_UP is always LKR; ADJUSTMENT is in the adjusted account's currency;
+ *   `bankCharge` = the bank's fee, taken from the sending account and posted with the transfer.
+ * - INCOME (account.manage): bankAccountId = receiving account, projectId, income category, date received,
+ *   proof attachment; payeeName = who paid (defaults to the project's client). Posted on final approval.
+ * Currency: EXPENSE may be LKR or USD; TOP_UP is always LKR; ADJUSTMENT and INCOME are in the account's currency;
  * TRANSFER `amount` is in the sending account's currency (toAmount = what the receiving account gets).
  * exchangeRate (LKR per 1 USD) is required whenever the currency is not LKR, or the two transfer accounts differ.
  */
+/** One part of a split expense, in the request currency. */
+export const expenseLineInput = z.object({
+  /** Required for project expenses, not allowed on general ones. */
+  projectId: z.string().uuid().nullable().optional(),
+  categoryId: z.string().uuid(),
+  amount: moneyInput,
+  note: z.string().trim().max(300).nullable().optional(),
+});
+
 export const expenseInput = z.object({
   requestType: requestType.default('EXPENSE'),
   paymentSource: paymentSource.nullable().optional(),
@@ -39,6 +55,10 @@ export const expenseInput = z.object({
    * Must agree with amount × rate within 0.01; computed when left out.
    */
   toAmount: moneyInput.nullable().optional(),
+  /** TRANSFER: the bank's fee in the sending account's currency (posted as a linked bank charge on approval). */
+  bankCharge: moneyInput.nullable().optional(),
+  /** EXPENSE: split over projects / categories. Must add up to `amount`. */
+  lines: z.array(expenseLineInput).min(1).max(50).optional(),
   adjustmentDirection: adjustmentDirection.nullable().optional(),
   scope: expenseScope.default('GENERAL'),
   projectId: z.string().uuid().nullable().optional(),
@@ -135,27 +155,50 @@ const accountRef = z.object({
   bankName: z.string(),
   accountNumber: z.string(),
   currency: z.string(),
+  /** Standard bank charge per transfer / payment, in the account's currency (prefills the charge box). */
+  transferCharge: z.string().nullable(),
+});
+
+const categoryRef = z.object({
+  id: z.string().uuid(),
+  code: z.string(),
+  name: z.string(),
+  parentName: z.string().nullable(),
+});
+const projectRef = z.object({ id: z.string().uuid(), code: z.string(), name: z.string() });
+
+export const expenseLineSchema = z.object({
+  lineNo: z.number().int(),
+  project: projectRef.nullable(),
+  category: categoryRef,
+  /** In the request currency */
+  amount: z.string(),
+  amountLkr: z.string(),
+  note: z.string().nullable(),
 });
 
 export const expenseSummarySchema = z.object({
   id: z.string().uuid(),
   requestType,
   paymentSource,
-  /** TRANSFER: the receiving account. */
+  /** TRANSFER / INCOME: the receiving account. */
   bankAccount: accountRef.nullable(),
   /** TRANSFER: the sending account. */
   fromAccount: accountRef.nullable(),
+  /** Company-account EXPENSE raised on the desktop: the company account Finance pays it from. */
+  payFromAccount: accountRef.nullable(),
   /** TRANSFER: what the receiving account gets, in its currency. */
   toAmount: z.string().nullable(),
   adjustmentDirection: adjustmentDirection.nullable(),
   scope: expenseScope,
-  project: z.object({ id: z.string().uuid(), code: z.string(), name: z.string() }).nullable(),
-  category: z.object({
-    id: z.string().uuid(),
-    code: z.string(),
-    name: z.string(),
-    parentName: z.string().nullable(),
-  }),
+  /** Project and category of the first line. */
+  project: projectRef.nullable(),
+  category: categoryRef,
+  /** Number of lines the amount is split over (1 for an ordinary request). */
+  lineCount: z.number().int(),
+  /** Other projects / categories on the request besides the first line's (for "P001 +2"). */
+  moreProjects: z.number().int(),
+  moreCategories: z.number().int(),
   expenseDate: z.string(),
   amount: z.string(),
   currency: z.string(),
@@ -209,6 +252,21 @@ export const expenseDetailSchema = expenseSummarySchema.extend({
   cancelledAt: z.string().datetime().nullable(),
   cancelReason: z.string().nullable(),
   currentCycle: z.number().int(),
+  /** The split over projects / categories (always at least one line). */
+  lines: z.array(expenseLineSchema),
+  /** TRANSFER not yet posted: the bank's fee that will be posted with it (sending account's currency). */
+  bankCharge: z.string().nullable(),
+  /** Bank charges posted automatically with this payment / transfer. */
+  bankCharges: z.array(
+    z.object({
+      id: z.string().uuid(),
+      referenceNo: z.string().nullable(),
+      amount: z.string(),
+      currency: z.string(),
+    }),
+  ),
+  /** Set on an automatic bank charge: the payment / transfer it belongs to. */
+  parent: z.object({ id: z.string().uuid(), referenceNo: z.string().nullable() }).nullable(),
   attachments: z.array(fileSchema),
   steps: z.array(stepSchema),
   payment: paymentSchema.nullable(),

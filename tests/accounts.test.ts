@@ -429,6 +429,7 @@ describe('USD company accounts and conversion rates', () => {
       ...office,
       branch: null,
       notes: null,
+      transferCharge: null,
       openingBalance: '10000',
       openingDate: '2026-10-01',
       currency: 'LKR' as const,

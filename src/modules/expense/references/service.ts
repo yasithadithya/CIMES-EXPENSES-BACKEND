@@ -8,7 +8,7 @@ import { renderReference, renderScopeKey, validateTemplate, type TemplateContext
 export const DEFAULT_TEMPLATE = 'CIMES/{YY}/{SEQ:5}';
 
 interface FormatFacts {
-  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | 'INCOME';
   scope: 'PROJECT' | 'GENERAL';
   categoryId: string;
   categoryParentId: string | null;
@@ -55,7 +55,7 @@ export async function nextSequence(tx: Tx, scopeKey: string): Promise<number> {
 export async function generateReference(
   tx: Tx,
   expense: {
-    requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
+    requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | 'INCOME';
     scope: 'PROJECT' | 'GENERAL';
     categoryId: string;
     projectId: string | null;
@@ -91,7 +91,7 @@ export async function generateReference(
 export interface FormatInput {
   name: string;
   template: string;
-  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | null;
+  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | 'INCOME' | null;
   scope?: 'PROJECT' | 'GENERAL' | null;
   categoryId?: string | null;
   priority: number;
@@ -172,7 +172,7 @@ export async function update(id: string, input: FormatInput, actor: AuditActor) 
 
 export async function preview(input: {
   template: string;
-  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
+  requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | 'INCOME';
   scope: 'PROJECT' | 'GENERAL';
   categoryId?: string;
   projectId?: string;

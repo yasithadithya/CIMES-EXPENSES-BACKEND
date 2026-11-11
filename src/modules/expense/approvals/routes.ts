@@ -36,7 +36,7 @@ const levelInput = z.object({
 
 const ruleBody = z.object({
   name: z.string().trim().min(2).max(100),
-  requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER', 'ANY']).default('ANY'),
+  requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER', 'INCOME', 'ANY']).default('ANY'),
   scope: z.enum(['PROJECT', 'GENERAL', 'ANY']).default('ANY'),
   categoryId: z.string().uuid().nullable().default(null),
   minAmount: moneyInputAllowZero.default('0'),
@@ -49,7 +49,7 @@ const ruleBody = z.object({
 const ruleSchema = z.object({
   id: z.string().uuid(),
   name: z.string(),
-  requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER', 'ANY']),
+  requestType: z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER', 'INCOME', 'ANY']),
   scope: z.enum(['PROJECT', 'GENERAL', 'ANY']),
   categoryId: z.string().uuid().nullable(),
   category: z.object({ id: z.string(), code: z.string(), name: z.string() }).nullable(),

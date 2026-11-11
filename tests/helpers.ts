@@ -12,6 +12,7 @@ const TABLES = [
   'BankAccountAssignment',
   'BankAccount',
   'ExpenseApprovalStep',
+  'ExpenseLine',
   'Expense',
   'ApprovalRuleLevel',
   'ApprovalRule',

@@ -33,6 +33,11 @@ const SYSTEM_ROLES: { name: string; description: string; permissions: readonly P
   },
   { name: 'Approver', description: 'Approves expenses routed to them', permissions: ['expense.approve', 'expense.view.own'] },
   { name: 'Staff', description: 'Raises and tracks own expenses', permissions: ['expense.create', 'expense.view.own'] },
+  {
+    name: 'Expense Officer',
+    description: 'Raises expenses on the desktop, paid from any office or company bank account',
+    permissions: ['expense.create.anyAccount', 'expense.view.own'],
+  },
 ];
 
 async function seedRoles(): Promise<Map<string, string>> {

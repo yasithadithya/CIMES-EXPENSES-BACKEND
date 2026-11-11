@@ -3,6 +3,7 @@ import type { AuthContext } from '../../../core/auth';
 import { prisma } from '../../../core/db';
 import { PAID_FROM_PAYMENT_ACCOUNT } from '../accounts/service';
 import { BASE_CURRENCY } from '../currency';
+import { lineLabels } from '../expenses/lines';
 import { pendingForApprover } from '../expenses/service';
 
 export const SPEND_STATUSES: ExpenseStatus[] = ['APPROVED', 'PAID'];
@@ -11,7 +12,8 @@ export const SPEND_STATUSES: ExpenseStatus[] = ['APPROVED', 'PAID'];
  * Company spend = expenses (from any account) + debit adjustments (bank charges).
  * Top-ups only move money between company accounts, so they are left out (otherwise an office-account
  * expense would be counted twice: once as the expense, once as the top-up that funded it).
- * Credit adjustments (interest) are reported separately (see adjustments()).
+ * Credit adjustments (interest) are reported separately (see adjustments()), and so is project income
+ * (see income() and projectSummary()). Automatic bank charges are debit adjustments, so they are spend.
  */
 export const SPEND_WHERE: Prisma.ExpenseWhereInput = {
   OR: [{ requestType: 'EXPENSE' }, { requestType: 'ADJUSTMENT', adjustmentDirection: 'DEBIT' }],
@@ -26,7 +28,7 @@ export interface ReportFilters {
   projectId?: string;
   categoryId?: string;
   /** Spend reports always stay within SPEND_WHERE; this narrows further (e.g. only bank charges). */
-  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER';
+  requestType?: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | 'INCOME';
   paymentSource?: 'USER_ACCOUNT' | 'MAIN_ACCOUNT';
   bankAccountId?: string;
   scope?: 'PROJECT' | 'GENERAL';
@@ -82,9 +84,9 @@ export function buildWhere(
       });
     }
   }
-  if (f.projectId) and.push({ projectId: f.projectId });
-  if (f.categoryId)
-    and.push({ OR: [{ categoryId: f.categoryId }, { category: { parentId: f.categoryId } }] });
+  // A split expense matches when any of its lines does (see lineFilter for line-level totals).
+  if (f.projectId) and.push({ lines: { some: { projectId: f.projectId } } });
+  if (f.categoryId) and.push({ lines: { some: categoryLineFilter(f.categoryId) } });
   if (f.requestType) and.push({ requestType: f.requestType });
   if (f.scope) and.push({ scope: f.scope });
   if (f.submittedById) and.push({ submittedById: f.submittedById });
@@ -114,40 +116,59 @@ export async function byUser(f: ReportFilters) {
     .sort((a, b) => Number(b.total) - Number(a.total));
 }
 
+function categoryLineFilter(categoryId: string): Prisma.ExpenseLineWhereInput {
+  return { OR: [{ categoryId }, { category: { parentId: categoryId } }] };
+}
+
+/** Lines of the matching requests, narrowed to the project / category asked for (a split expense counts only those lines). */
+function lineWhere(f: ReportFilters, expense: Prisma.ExpenseWhereInput): Prisma.ExpenseLineWhereInput {
+  return {
+    expense,
+    ...(f.projectId ? { projectId: f.projectId } : {}),
+    ...(f.categoryId ? categoryLineFilter(f.categoryId) : {}),
+  };
+}
+
+/** Spend by project, from the request lines (a split expense is shared out over its projects). */
 export async function byProject(f: ReportFilters) {
-  const groups = await prisma.expense.groupBy({
-    by: ['projectId'],
-    where: buildWhere(f, SPEND_STATUSES, true),
-    _count: { _all: true },
+  // Grouped per request too, so "count" is the number of requests (not lines) on the project.
+  const groups = await prisma.expenseLine.groupBy({
+    by: ['projectId', 'expenseId'],
+    where: lineWhere(f, buildWhere(f, SPEND_STATUSES, true)),
     _sum: { amountLkr: true },
   });
-  const ids = groups.map((g) => g.projectId).filter((x): x is string => !!x);
+  const totals = new Map<string | null, { count: number; total: Prisma.Decimal }>();
+  for (const g of groups) {
+    const t = totals.get(g.projectId) ?? { count: 0, total: ZERO };
+    totals.set(g.projectId, { count: t.count + 1, total: t.total.plus(g._sum.amountLkr ?? ZERO) });
+  }
+  const ids = [...totals.keys()].filter((x): x is string => !!x);
   const projects = await prisma.project.findMany({
     where: { id: { in: ids } },
     select: { id: true, code: true, name: true, client: true },
   });
   const map = new Map(projects.map((p) => [p.id, p]));
-  return groups
-    .map((g) => {
-      const p = g.projectId ? map.get(g.projectId) : null;
+  return [...totals.entries()]
+    .map(([projectId, t]) => {
+      const p = projectId ? map.get(projectId) : null;
       return {
-        projectId: g.projectId,
+        projectId,
         code: p?.code ?? 'GENERAL',
         name: p?.name ?? 'General (no project)',
         client: p?.client ?? null,
-        count: g._count._all,
-        total: money(g._sum.amountLkr),
+        count: t.count,
+        total: money(t.total),
       };
     })
     .sort((a, b) => Number(b.total) - Number(a.total));
 }
 
-/** Category totals with sub-categories rolled up into their parent. */
+/** Category totals with sub-categories rolled up into their parent, from the request lines. */
 export async function byCategory(f: ReportFilters) {
-  const groups = await prisma.expense.groupBy({
-    by: ['categoryId'],
-    where: buildWhere(f, SPEND_STATUSES, true),
-    _count: { _all: true },
+  // Grouped per request too, so counts are requests (not lines).
+  const groups = await prisma.expenseLine.groupBy({
+    by: ['categoryId', 'expenseId'],
+    where: lineWhere(f, buildWhere(f, SPEND_STATUSES, true)),
     _sum: { amountLkr: true },
   });
   const cats = await prisma.expenseCategory.findMany({
@@ -158,9 +179,10 @@ export async function byCategory(f: ReportFilters) {
     categoryId: string;
     code: string;
     name: string;
-    count: number;
+    /** Requests under this category, including its sub-categories (one split over two of them counts once). */
+    requests: Set<string>;
     total: Prisma.Decimal;
-    children: { categoryId: string; code: string; name: string; count: number; total: string }[];
+    children: Map<string, { categoryId: string; code: string; name: string; count: number; total: Prisma.Decimal }>;
   }
   const top = new Map<string, Node>();
   const ensureTop = (id: string): Node => {
@@ -171,9 +193,9 @@ export async function byCategory(f: ReportFilters) {
         categoryId: id,
         code: c?.code ?? '?',
         name: c?.name ?? 'Unknown',
-        count: 0,
+        requests: new Set(),
         total: ZERO,
-        children: [],
+        children: new Map(),
       };
       top.set(id, n);
     }
@@ -182,28 +204,24 @@ export async function byCategory(f: ReportFilters) {
   for (const g of groups) {
     const c = catMap.get(g.categoryId);
     const sum = g._sum.amountLkr ?? ZERO;
+    const node = ensureTop(c?.parentId ?? g.categoryId);
+    node.requests.add(g.expenseId);
+    node.total = node.total.plus(sum);
     if (c?.parentId) {
-      const parent = ensureTop(c.parentId);
-      parent.count += g._count._all;
-      parent.total = parent.total.plus(sum);
-      parent.children.push({
-        categoryId: c.id,
-        code: c.code,
-        name: c.name,
-        count: g._count._all,
-        total: money(sum),
-      });
-    } else {
-      const n = ensureTop(g.categoryId);
-      n.count += g._count._all;
-      n.total = n.total.plus(sum);
+      const child = node.children.get(c.id) ?? { categoryId: c.id, code: c.code, name: c.name, count: 0, total: ZERO };
+      node.children.set(c.id, { ...child, count: child.count + 1, total: child.total.plus(sum) });
     }
   }
   return [...top.values()]
     .map((n) => ({
-      ...n,
+      categoryId: n.categoryId,
+      code: n.code,
+      name: n.name,
+      count: n.requests.size,
       total: money(n.total),
-      children: n.children.sort((a, b) => Number(b.total) - Number(a.total)),
+      children: [...n.children.values()]
+        .map((ch) => ({ ...ch, total: money(ch.total) }))
+        .sort((a, b) => Number(b.total) - Number(a.total)),
     }))
     .sort((a, b) => Number(b.total) - Number(a.total));
 }
@@ -266,10 +284,17 @@ export async function turnaround(f: ReportFilters) {
   };
 }
 
+/** Lines for the "P001, P002" / "Materials +2" labels of split requests. */
+const lineLabelInclude = {
+  orderBy: { lineNo: 'asc' },
+  select: { project: { select: { code: true } }, category: { select: { name: true } } },
+} as const;
+
 const listInclude = {
   project: { select: { code: true, name: true } },
   bankAccount: { select: { name: true, accountNumber: true } },
   category: { select: { code: true, name: true } },
+  lines: lineLabelInclude,
   payment: true,
 } as const;
 
@@ -314,8 +339,7 @@ export async function unpaid(f: ReportFilters, opts: { financeQueue?: boolean } 
     ageDays: r.approvedAt ? Math.floor((now - r.approvedAt.getTime()) / 86_400_000) : 0,
     submittedBy: names.get(r.submittedById) ?? 'Unknown',
     payeeName: r.payeeName,
-    project: r.project?.code ?? null,
-    category: r.category.name,
+    ...lineLabels(r.lines, r),
     requestType: r.requestType,
     paymentSource: r.paymentSource,
     bankAccount: r.bankAccount ? `${r.bankAccount.name} (${r.bankAccount.accountNumber})` : null,
@@ -360,8 +384,7 @@ export async function paidRegister(f: ReportFilters) {
     exchangeRate: (r.payment?.exchangeRate ?? r.exchangeRate)?.toFixed(4) ?? null,
     payeeName: r.payeeName,
     submittedBy: names.get(r.submittedById) ?? 'Unknown',
-    project: r.project?.code ?? null,
-    category: r.category.name,
+    ...lineLabels(r.lines, r),
   }));
 }
 
@@ -428,6 +451,7 @@ type MovementKind =
   | 'TRANSFER_IN'
   | 'TRANSFER_OUT'
   | 'EXPENSE'
+  | 'INCOME'
   | 'CREDIT'
   | 'CHARGE';
 
@@ -440,8 +464,10 @@ type MovementKind =
  * - a top-up is money out of the company account it was paid from and money in to the office account;
  * - an expense is money out of the office account it was paid from, or the company account Finance paid it from;
  * - an adjustment is money in (interest, credits) or out (bank charges) of the adjusted account;
- * - a transfer is money out of the sending account (amount) and money in to the receiving one (toAmount).
- * Adjustments and transfers are dated by the bank statement date; payments by the payment date. Paid/posted money only.
+ * - a transfer is money out of the sending account (amount) and money in to the receiving one (toAmount);
+ * - project income is money in to the account that received it.
+ * Adjustments, transfers and income are dated by the bank statement date; payments by the payment date.
+ * Paid/posted money only.
  */
 export async function accountBalances(f: ReportFilters) {
   const accountSelect = {
@@ -476,6 +502,7 @@ export async function accountBalances(f: ReportFilters) {
         include: {
           project: { select: { code: true } },
           category: { select: { name: true } },
+          lines: lineLabelInclude,
           bankAccount: { select: { id: true, name: true, accountNumber: true } },
           fromAccount: { select: { id: true, name: true, accountNumber: true } },
           payment: { select: { bankAccountId: true, paidAt: true, slipOrTxnNo: true, amount: true } },
@@ -522,10 +549,11 @@ export async function accountBalances(f: ReportFilters) {
         legs.push({ accountId: e.bankAccountId, kind: 'TRANSFER_IN', day, amount: e.toAmount ?? e.amount });
     } else if (e.bankAccountId && byId.has(e.bankAccountId)) {
       const amount = byId.get(e.bankAccountId)!.currency === BASE_CURRENCY ? e.amountLkr : e.amount;
-      if (e.requestType === 'ADJUSTMENT') {
+      if (e.requestType === 'ADJUSTMENT' || e.requestType === 'INCOME') {
         legs.push({
           accountId: e.bankAccountId,
-          kind: e.adjustmentDirection === 'CREDIT' ? 'CREDIT' : 'CHARGE',
+          kind:
+            e.requestType === 'INCOME' ? 'INCOME' : e.adjustmentDirection === 'CREDIT' ? 'CREDIT' : 'CHARGE',
           day: e.expenseDate.toISOString().slice(0, 10),
           amount,
         });
@@ -542,6 +570,7 @@ export async function accountBalances(f: ReportFilters) {
     const paidFromPaymentAccount =
       e.requestType !== 'ADJUSTMENT' &&
       e.requestType !== 'TRANSFER' &&
+      e.requestType !== 'INCOME' &&
       !(e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT');
     if (from && from !== e.bankAccountId && paidFromPaymentAccount && byId.has(from)) {
       legs.push({
@@ -555,7 +584,8 @@ export async function accountBalances(f: ReportFilters) {
     for (const leg of legs) {
       if (f.to && leg.day > f.to) continue;
       const b = buckets.get(leg.accountId)!;
-      const into = leg.kind === 'TOP_UP_IN' || leg.kind === 'TRANSFER_IN' || leg.kind === 'CREDIT';
+      const into =
+        leg.kind === 'TOP_UP_IN' || leg.kind === 'TRANSFER_IN' || leg.kind === 'INCOME' || leg.kind === 'CREDIT';
       if (f.from && leg.day < f.from) {
         b.before = into ? b.before.plus(leg.amount) : b.before.minus(leg.amount);
         continue;
@@ -581,11 +611,10 @@ export async function accountBalances(f: ReportFilters) {
               ? `Transfer to ${label(e.bankAccount)} · ${e.description}`
               : leg.kind === 'TRANSFER_IN' && e.fromAccount
                 ? `Transfer from ${label(e.fromAccount)} · ${e.description}`
-                : leg.kind === 'EXPENSE'
-              ? `${e.payeeName} · ${e.description}`
-              : e.description,
-        category: e.category.name,
-        project: e.project?.code ?? null,
+                : leg.kind === 'EXPENSE' || leg.kind === 'INCOME'
+                  ? `${e.payeeName} · ${e.description}`
+                  : e.description,
+        ...lineLabels(e.lines, e),
         submittedBy: names.get(e.submittedById) ?? 'Unknown',
         slipOrTxnNo: e.payment?.slipOrTxnNo ?? null,
         amount: leg.amount.toFixed(2),
@@ -650,6 +679,105 @@ export async function accountBalances(f: ReportFilters) {
   };
 }
 
+// ───────────── Project income ─────────────
+
+/**
+ * Posted project income (money received for a project), newest first, with the LKR total.
+ * Dated by the bank statement date unless the posting date is asked for.
+ */
+export async function income(f: ReportFilters) {
+  const rows = await prisma.expense.findMany({
+    where: buildWhere({
+      ...f,
+      requestType: 'INCOME',
+      status: ['PAID'],
+      dateBasis: f.dateBasis === 'paidAt' ? 'paidAt' : 'expenseDate',
+    }),
+    include: {
+      project: { select: { code: true, name: true } },
+      category: { select: { name: true } },
+      bankAccount: { select: { name: true, accountNumber: true } },
+    },
+    orderBy: [{ expenseDate: 'desc' }, { createdAt: 'desc' }],
+  });
+  const names = await submitterNames(rows.map((r) => r.submittedById));
+  let total = ZERO;
+  const lines = rows.map((r) => {
+    total = total.plus(r.amountLkr);
+    return {
+      id: r.id,
+      referenceNo: r.referenceNo,
+      date: r.expenseDate.toISOString().slice(0, 10),
+      project: r.project?.code ?? null,
+      projectName: r.project?.name ?? null,
+      receivedFrom: r.payeeName,
+      category: r.category.name,
+      account: r.bankAccount ? `${r.bankAccount.name} (${r.bankAccount.accountNumber})` : '',
+      description: r.description,
+      submittedBy: names.get(r.submittedById) ?? 'Unknown',
+      amount: r.amount.toFixed(2),
+      currency: r.currency,
+      exchangeRate: r.exchangeRate?.toFixed(4) ?? null,
+      amountLkr: r.amountLkr.toFixed(2),
+    };
+  });
+  return { totals: { count: lines.length, total: money(total) }, rows: lines };
+}
+
+/**
+ * Income vs spend per project, in LKR: posted income, approved/paid spend (from the request lines, so a
+ * split expense is shared out over its projects) and the difference. General (no-project) spend is left out.
+ */
+export async function projectSummary(f: ReportFilters) {
+  const base: ReportFilters = { ...f, status: undefined, requestType: undefined, categoryId: undefined };
+  const onProject = f.projectId ? { projectId: f.projectId } : { projectId: { not: null } };
+  const [spend, received] = await Promise.all([
+    prisma.expenseLine.groupBy({
+      by: ['projectId'],
+      where: { expense: buildWhere(base, SPEND_STATUSES, true), ...onProject },
+      _sum: { amountLkr: true },
+    }),
+    prisma.expenseLine.groupBy({
+      by: ['projectId'],
+      where: { expense: buildWhere({ ...base, requestType: 'INCOME', status: ['PAID'] }), ...onProject },
+      _sum: { amountLkr: true },
+    }),
+  ]);
+  const byProjectId = new Map<string, { income: Prisma.Decimal; spend: Prisma.Decimal }>();
+  const entry = (id: string) => {
+    let e = byProjectId.get(id);
+    if (!e) byProjectId.set(id, (e = { income: ZERO, spend: ZERO }));
+    return e;
+  };
+  for (const g of spend) if (g.projectId) entry(g.projectId).spend = g._sum.amountLkr ?? ZERO;
+  for (const g of received) if (g.projectId) entry(g.projectId).income = g._sum.amountLkr ?? ZERO;
+  const projects = await prisma.project.findMany({
+    where: { id: { in: [...byProjectId.keys()] } },
+    select: { id: true, code: true, name: true, client: true },
+    orderBy: { code: 'asc' },
+  });
+  let totalIncome = ZERO;
+  let totalSpend = ZERO;
+  const rows = projects.map((p) => {
+    const t = byProjectId.get(p.id)!;
+    totalIncome = totalIncome.plus(t.income);
+    totalSpend = totalSpend.plus(t.spend);
+    return {
+      projectId: p.id,
+      code: p.code,
+      name: p.name,
+      client: p.client,
+      income: money(t.income),
+      spend: money(t.spend),
+      net: money(t.income.minus(t.spend)),
+    };
+  });
+  return {
+    totals: { income: money(totalIncome), spend: money(totalSpend), net: money(totalIncome.minus(totalSpend)) },
+    rows,
+  };
+}
+
 // ───────────── Director dashboard ─────────────
 
 function colomboMonthStart(offsetMonths = 0): Date {
@@ -677,7 +805,7 @@ export async function directorDashboard(auth: AuthContext) {
       AND: [SPEND_WHERE, { approvedAt: { gte: monthStart }, status: { in: ['APPROVED', 'PAID'] } }],
     }),
     sumCount({ AND: [SPEND_WHERE, { paidAt: { gte: monthStart }, status: 'PAID' }] }),
-    sumCount({ status: 'APPROVED', requestType: { notIn: ['ADJUSTMENT', 'TRANSFER'] } }),
+    sumCount({ status: 'APPROVED', requestType: { notIn: ['ADJUSTMENT', 'TRANSFER', 'INCOME'] } }),
   ]);
 
   const trendRows = await prisma.$queryRaw<

@@ -15,6 +15,7 @@ export const PERMISSIONS = {
   'expense.referenceFormat.manage': { label: 'Manage reference number formats', group: 'Expenses: setup' },
 
   'expense.create': { label: 'Raise expenses (own)', group: 'Expenses' },
+  'expense.create.anyAccount': { label: 'Raise expenses on the desktop, paid from any bank account', group: 'Expenses' },
   'expense.view.own': { label: 'View own expenses', group: 'Expenses' },
   'expense.view.all': { label: 'View all expenses', group: 'Expenses' },
   'expense.approve': { label: 'Eligible to approve expenses', group: 'Expenses' },
@@ -22,7 +23,7 @@ export const PERMISSIONS = {
   'expense.cancel': { label: 'Cancel approved expenses', group: 'Expenses' },
   'expense.reports.view': { label: 'View expense reports', group: 'Expenses: reporting' },
 
-  'account.manage': { label: 'Manage bank accounts, raise top-ups and company-account adjustments', group: 'Accounts' },
+  'account.manage': { label: 'Manage bank accounts, raise top-ups and company-account adjustments, record project income', group: 'Accounts' },
   'account.view.all': { label: 'View all office account summaries', group: 'Accounts' },
 
   'dashboard.director.view': { label: 'View director dashboard', group: 'Dashboards' },
