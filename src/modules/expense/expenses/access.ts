@@ -23,7 +23,10 @@ export async function canViewExpense(
   if (p.has('expense.view.all')) return true;
   if (
     e.submittedById === auth.user.id &&
-    (p.has('expense.view.own') || p.has('expense.create') || p.has('account.manage'))
+    (p.has('expense.view.own') ||
+      p.has('expense.create') ||
+      p.has('expense.create.anyAccount') ||
+      p.has('account.manage'))
   )
     return true;
   // Transfers touch two accounts: holders of either side can see them.

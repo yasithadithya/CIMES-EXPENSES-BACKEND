@@ -93,7 +93,15 @@ m.route({
   path: '/options',
   summary: 'Active accounts for pickers (payments, top-ups, adjustments, transfers, income)',
   // expense.create: staff choose where to transfer money from their own office account.
-  access: { any: ['account.manage', 'account.view.all', 'expense.payment.record', 'expense.create'] },
+  access: {
+    any: [
+      'account.manage',
+      'account.view.all',
+      'expense.payment.record',
+      'expense.create',
+      'expense.create.anyAccount',
+    ],
+  },
   query: z.object({ type: accountType.optional() }),
   response: z.array(
     z.object({
@@ -105,9 +113,11 @@ m.route({
       currency: z.string(),
       transferCharge: z.string().nullable(),
       holders: z.array(z.string()),
+      /** Office accounts, for desktop expense entry / Finance only: what can still be spent. */
+      available: z.string().nullable(),
     }),
   ),
-  handler: async ({ res, query }) => ok(res, await accounts.options(query.type)),
+  handler: async ({ res, query, auth }) => ok(res, await accounts.options(query.type, auth)),
 });
 
 m.route({

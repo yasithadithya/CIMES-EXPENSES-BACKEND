@@ -15,6 +15,7 @@ export const PERMISSIONS = {
   'expense.referenceFormat.manage': { label: 'Manage reference number formats', group: 'Expenses: setup' },
 
   'expense.create': { label: 'Raise expenses (own)', group: 'Expenses' },
+  'expense.create.anyAccount': { label: 'Raise expenses on the desktop, paid from any bank account', group: 'Expenses' },
   'expense.view.own': { label: 'View own expenses', group: 'Expenses' },
   'expense.view.all': { label: 'View all expenses', group: 'Expenses' },
   'expense.approve': { label: 'Eligible to approve expenses', group: 'Expenses' },

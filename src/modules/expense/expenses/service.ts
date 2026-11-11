@@ -48,6 +48,7 @@ const summaryInclude = {
   project: { select: { id: true, code: true, name: true } },
   bankAccount: accountRefSelect,
   fromAccount: accountRefSelect,
+  payFromAccount: accountRefSelect,
   category: { select: { id: true, code: true, name: true, parent: { select: { name: true } } } },
   lines: { select: { projectId: true, categoryId: true } },
 } as const satisfies Prisma.ExpenseInclude;
@@ -84,6 +85,7 @@ async function toSummaries(rows: SummaryRow[]) {
     paymentSource: r.paymentSource,
     bankAccount: accountRef(r.bankAccount),
     fromAccount: accountRef(r.fromAccount),
+    payFromAccount: accountRef(r.payFromAccount),
     toAmount: r.toAmount?.toFixed(2) ?? null,
     adjustmentDirection: r.adjustmentDirection,
     scope: r.scope,
@@ -129,6 +131,8 @@ export type ExpenseSummary = Awaited<ReturnType<typeof toSummaries>>[number];
 export function canRaise(auth: AuthContext, requestType: Expense['requestType']): boolean {
   if (requestType === 'INCOME') return auth.permissions.has('account.manage');
   if (auth.permissions.has('expense.create')) return true;
+  // Desktop expense entry (any bank account) raises expenses only.
+  if (requestType === 'EXPENSE' && auth.permissions.has('expense.create.anyAccount')) return true;
   return requestType !== 'EXPENSE' && auth.permissions.has('account.manage');
 }
 
@@ -138,6 +142,8 @@ interface EntryData {
   paymentSource: Expense['paymentSource'];
   bankAccountId: string | null;
   fromAccountId: string | null;
+  /** EXPENSE only: the company account chosen to pay a company-account expense (desktop entry). */
+  payFromAccountId?: string | null;
   toAmount: Prisma.Decimal | null;
   bankCharge: Prisma.Decimal | null;
   adjustmentDirection: Expense['adjustmentDirection'];
@@ -233,7 +239,10 @@ async function validateTransfer(tx: Tx, auth: AuthContext, input: ExpenseInput):
   const own = await currentAccountOf(tx, auth.user.id);
   const fromId = input.fromAccountId ?? own?.id;
   if (!fromId)
-    throw fieldError('fromAccountId', 'No office account is assigned to you. Choose the account to send from.');
+    throw fieldError(
+      'fromAccountId',
+      'No office account is assigned to you. Choose the account to send from.',
+    );
   const from = await tx.bankAccount.findUnique({ where: { id: fromId } });
   if (!from || !from.isActive) throw fieldError('fromAccountId', 'Account not found or inactive');
   if (own?.id !== from.id && !auth.permissions.has('account.manage')) {
@@ -364,8 +373,7 @@ async function validateEntry(
 
   if (input.requestType === 'INCOME') {
     // Money received for a project. In the receiving account's currency (USD account → USD + rate).
-    if (!input.bankAccountId)
-      throw fieldError('bankAccountId', 'Choose the account that received the money');
+    if (!input.bankAccountId) throw fieldError('bankAccountId', 'Choose the account that received the money');
     const account = await resolveTargetAccount(tx, auth, input.bankAccountId, true);
     if (!input.projectId) throw fieldError('projectId', 'Select the project the money is for');
     const project = await tx.project.findUnique({ where: { id: input.projectId } });
@@ -392,9 +400,31 @@ async function validateEntry(
   }
 
   // EXPENSE
-  if (!input.paymentSource) throw fieldError('paymentSource', 'Choose which account pays');
+  let paymentSource = input.paymentSource;
   let bankAccountId: string | null = null;
-  if (input.paymentSource === 'USER_ACCOUNT') {
+  let payFromAccountId: string | null = null;
+  if (input.bankAccountId) {
+    // Desktop entry: any active account pays. An office account works like the holder's own expense
+    // (balance check, the person who raised it records the payment); a company account is paid by Finance.
+    if (!auth.permissions.has('expense.create.anyAccount'))
+      throw new ForbiddenError('You can only pay from your own office account or the company account');
+    const account = await tx.bankAccount.findUnique({ where: { id: input.bankAccountId } });
+    if (!account || !account.isActive) throw fieldError('bankAccountId', 'Account not found or inactive');
+    if (account.type === 'USER') {
+      paymentSource = 'USER_ACCOUNT';
+      bankAccountId = account.id;
+    } else {
+      paymentSource = 'MAIN_ACCOUNT';
+      payFromAccountId = account.id;
+    }
+  } else if (!paymentSource) {
+    throw fieldError(
+      'paymentSource',
+      auth.permissions.has('expense.create.anyAccount')
+        ? 'Choose the account that pays'
+        : 'Choose which account pays',
+    );
+  } else if (paymentSource === 'USER_ACCOUNT') {
     const account = await currentAccountOf(tx, auth.user.id);
     if (!account || !account.isActive) {
       throw fieldError(
@@ -446,8 +476,9 @@ async function validateEntry(
     ...currencyData(input, input.currency),
     ...NOT_A_TRANSFER,
     requestType: 'EXPENSE',
-    paymentSource: input.paymentSource,
+    paymentSource,
     bankAccountId,
+    payFromAccountId,
     adjustmentDirection: null,
     scope: input.scope,
     // The first line decides the category-specific approval rule and the {CAT} / {PRJ} reference tokens.
@@ -490,7 +521,7 @@ async function assertWithinBalance(
   const available = await availableBalance(tx, account, selfId);
   if (e.amountLkr.greaterThan(available)) {
     throw new BusinessRuleError(
-      `The amount is more than the available balance of your office account (${formatLkr(available)}). Request a top-up first, or pay from the company account.`,
+      `The amount is more than the available balance of the office account ${account.name} (${formatLkr(available)}). Request a top-up first, or pay from the company account.`,
       { available: available.toFixed(2) },
     );
   }
@@ -502,6 +533,7 @@ function snapshotForAudit(e: Expense, lines?: LineInput[]) {
     paymentSource: e.paymentSource,
     bankAccountId: e.bankAccountId,
     fromAccountId: e.fromAccountId,
+    ...(e.payFromAccountId ? { payFromAccountId: e.payFromAccountId } : {}),
     toAmount: e.toAmount?.toFixed(2) ?? null,
     bankCharge: e.bankCharge?.toFixed(2) ?? null,
     adjustmentDirection: e.adjustmentDirection,
@@ -797,7 +829,7 @@ export function canPay(
     e.requestType === 'EXPENSE' &&
     e.paymentSource === 'USER_ACCOUNT' &&
     e.submittedById === auth.user.id &&
-    auth.permissions.has('expense.create')
+    (auth.permissions.has('expense.create') || auth.permissions.has('expense.create.anyAccount'))
   );
 }
 

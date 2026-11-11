@@ -227,13 +227,18 @@ export async function list(filter: { type?: BankAccountType; isActive?: boolean 
 }
 
 /** Compact list for pickers (active accounts only). */
-export async function options(type?: BankAccountType) {
+export async function options(type?: BankAccountType, auth?: AuthContext) {
   const rows = await prisma.bankAccount.findMany({
     where: { isActive: true, ...(type ? { type } : {}) },
     include: holderInclude,
     orderBy: [{ type: 'asc' }, { name: 'asc' }],
   });
+  // Balances of other people's office accounts are shown only to desktop expense entry and Finance.
+  const withBalance = !!auth && (canSeeAll(auth) || auth.permissions.has('expense.create.anyAccount'));
+  const userAccounts = withBalance ? rows.filter((r) => r.type === 'USER') : [];
+  const totals = await computeTotals(prisma, userAccounts);
   return rows.map((r) => ({
+    available: withBalance && r.type === 'USER' ? totalsDto(r, totals.get(r.id)).available : null,
     id: r.id,
     type: r.type,
     name: r.name,
@@ -334,7 +339,11 @@ export async function detail(auth: AuthContext, id: string) {
     // The other side of a cross-currency transfer, shown as the "original" amount.
     const transferOther =
       isTransfer && own && e.currency !== a.currency
-        ? { amount: e.amount.toFixed(2), currency: e.currency, exchangeRate: e.exchangeRate?.toFixed(4) ?? null }
+        ? {
+            amount: e.amount.toFixed(2),
+            currency: e.currency,
+            exchangeRate: e.exchangeRate?.toFixed(4) ?? null,
+          }
         : null;
     return {
       id: e.id,
@@ -381,7 +390,9 @@ export async function detail(auth: AuthContext, id: string) {
         category: e.category.name,
         description: isTransfer ? transferText(e) : e.description,
         submittedBy: names.get(e.submittedById) ?? 'Unknown',
-        amount: (isTransfer ? (own ? (e.toAmount ?? e.amount) : e.amount) : inAccountCurrency(a, e)).toFixed(2),
+        amount: (isTransfer ? (own ? (e.toAmount ?? e.amount) : e.amount) : inAccountCurrency(a, e)).toFixed(
+          2,
+        ),
         /** Money expected in (top-ups, transfers and income received) rather than committed out. */
         incoming:
           e.requestType === 'TOP_UP' ||

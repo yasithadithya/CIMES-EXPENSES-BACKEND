@@ -344,6 +344,9 @@ model Expense {
   bankAccountId       String?              @db.Uuid
   /// TRANSFER only: the account the money leaves. `amount`/`currency` are in this account's currency.
   fromAccountId       String?              @db.Uuid
+  /// MAIN_ACCOUNT expense raised on the desktop: the company account chosen to pay it (Finance pays from it).
+  /// Only a plan: balances count the payment's own bankAccountId.
+  payFromAccountId    String?              @db.Uuid
   /// TRANSFER only: what the receiving account gets, in its currency (differs from `amount` across currencies).
   toAmount            Decimal?             @db.Decimal(14, 2)
   /// TRANSFER only: the bank's fee (sending account's currency), posted as a linked charge when the transfer is approved.
@@ -384,15 +387,16 @@ model Expense {
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @updatedAt
 
-  project     Project?              @relation(fields: [projectId], references: [id])
-  category    ExpenseCategory       @relation(fields: [categoryId], references: [id])
-  bankAccount BankAccount?          @relation("ExpenseAccount", fields: [bankAccountId], references: [id])
-  fromAccount BankAccount?          @relation("TransferFrom", fields: [fromAccountId], references: [id])
-  parent      Expense?              @relation("BankCharge", fields: [parentExpenseId], references: [id])
-  bankCharges Expense[]             @relation("BankCharge")
-  lines       ExpenseLine[]
-  steps       ExpenseApprovalStep[]
-  payment     Payment?
+  project        Project?              @relation(fields: [projectId], references: [id])
+  category       ExpenseCategory       @relation(fields: [categoryId], references: [id])
+  bankAccount    BankAccount?          @relation("ExpenseAccount", fields: [bankAccountId], references: [id])
+  fromAccount    BankAccount?          @relation("TransferFrom", fields: [fromAccountId], references: [id])
+  payFromAccount BankAccount?          @relation("PayFrom", fields: [payFromAccountId], references: [id])
+  parent         Expense?              @relation("BankCharge", fields: [parentExpenseId], references: [id])
+  bankCharges    Expense[]             @relation("BankCharge")
+  lines          ExpenseLine[]
+  steps          ExpenseApprovalStep[]
+  payment        Payment?
 
   @@index([status])
   @@index([bankAccountId, status])
@@ -547,10 +551,11 @@ model BankAccount {
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
 
-  assignments  BankAccountAssignment[]
-  expenses     Expense[]               @relation("ExpenseAccount")
-  transfersOut Expense[]               @relation("TransferFrom")
-  payments     Payment[]
+  assignments     BankAccountAssignment[]
+  expenses        Expense[]               @relation("ExpenseAccount")
+  transfersOut    Expense[]               @relation("TransferFrom")
+  plannedPayments Expense[]               @relation("PayFrom")
+  payments        Payment[]
 
   @@index([type, isActive])
 }

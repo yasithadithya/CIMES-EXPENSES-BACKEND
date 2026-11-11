@@ -82,7 +82,8 @@ export async function recordPayment(
       throw fieldError('paidAt', 'Payment date cannot be in the future');
 
     const fromOfficeAccount = e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT';
-    const accountId = fromOfficeAccount ? e.bankAccountId : input.bankAccountId;
+    // A company-account expense raised on the desktop names the account that pays it.
+    const accountId = fromOfficeAccount ? e.bankAccountId : (e.payFromAccountId ?? input.bankAccountId);
     if (!accountId) throw fieldError('bankAccountId', 'Choose the company account the payment was made from');
     const account = await tx.bankAccount.findUnique({ where: { id: accountId } });
     if (!account) throw fieldError('bankAccountId', 'Account not found');

@@ -20,6 +20,8 @@ export const expenseScope = z.enum(['PROJECT', 'GENERAL']);
 /**
  * One input for all request types (checked per type in the service):
  * - EXPENSE: paymentSource, scope/project, category, payee required. USER_ACCOUNT uses the caller's office account.
+ *   With expense.create.anyAccount (desktop entry), `bankAccountId` names any active account instead: an office
+ *   account sets USER_ACCOUNT on that account, a company account sets MAIN_ACCOUNT paid from that account.
  *   `lines` splits it over several projects / categories (one receipt, approval, reference no. and payment);
  *   `amount` must equal the sum of the lines. Without `lines`, projectId / categoryId / amount are the single line.
  * - TOP_UP: bankAccountId = office account to top up (defaults to the caller's own). Category is assigned automatically.
@@ -183,6 +185,8 @@ export const expenseSummarySchema = z.object({
   bankAccount: accountRef.nullable(),
   /** TRANSFER: the sending account. */
   fromAccount: accountRef.nullable(),
+  /** Company-account EXPENSE raised on the desktop: the company account Finance pays it from. */
+  payFromAccount: accountRef.nullable(),
   /** TRANSFER: what the receiving account gets, in its currency. */
   toAmount: z.string().nullable(),
   adjustmentDirection: adjustmentDirection.nullable(),
