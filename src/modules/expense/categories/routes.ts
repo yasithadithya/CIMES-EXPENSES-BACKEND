@@ -11,7 +11,7 @@ const appliesTo = z.enum(['PROJECT', 'GENERAL', 'BOTH']);
  * EXPENSE categories are offered on expenses, ADJUSTMENT on adjustments, INCOME on project income;
  * a TOP_UP / TRANSFER category is used automatically for top-ups / transfers.
  */
-const kind = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER', 'INCOME']);
+const kind = z.enum(['EXPENSE', 'TOP_UP', 'ADJUSTMENT', 'TRANSFER', 'INCOME', 'ASSET_PURCHASE']);
 const code = z
   .string()
   .trim()

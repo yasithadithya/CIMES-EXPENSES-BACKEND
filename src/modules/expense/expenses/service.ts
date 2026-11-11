@@ -189,7 +189,9 @@ async function validateCategory(
   if (!category || !category.isActive || (category.parent && !category.parent.isActive)) {
     throw fieldError(field, 'Category not found or inactive');
   }
-  if (category.kind !== kind) throw fieldError(field, 'This category cannot be used here');
+  // Asset-purchase categories are raised on ordinary expense requests.
+  const usable = category.kind === kind || (kind === 'EXPENSE' && category.kind === 'ASSET_PURCHASE');
+  if (!usable) throw fieldError(field, 'This category cannot be used here');
   if (category.appliesTo !== 'BOTH' && category.appliesTo !== scope) {
     throw fieldError(field, `This category applies to ${category.appliesTo.toLowerCase()} expenses only`);
   }
