@@ -233,8 +233,8 @@ export async function options(type?: BankAccountType, auth?: AuthContext) {
     include: holderInclude,
     orderBy: [{ type: 'asc' }, { name: 'asc' }],
   });
-  // Balances of other people's office accounts are shown only to desktop expense entry and Finance.
-  const withBalance = !!auth && (canSeeAll(auth) || auth.permissions.has('expense.create.anyAccount'));
+  // Balances of other people's office accounts are shown only to Finance (to choose the paying account).
+  const withBalance = !!auth && (canSeeAll(auth) || auth.permissions.has('expense.payment.record'));
   const userAccounts = withBalance ? rows.filter((r) => r.type === 'USER') : [];
   const totals = await computeTotals(prisma, userAccounts);
   return rows.map((r) => ({

@@ -309,11 +309,12 @@ async function submitterNames(ids: string[]) {
 /** Approved but not yet paid, oldest first, with age in days. */
 /**
  * Approved but not yet paid, oldest first, with age in days.
- * financeQueue: only what Finance pays (company-account expenses and top-ups); office-account expenses are paid by their submitters.
+ * financeQueue: everything Finance may pay: every approved expense (office or company account; Finance can
+ * pay from any account) and top-ups.
  */
 export async function unpaid(f: ReportFilters, opts: { financeQueue?: boolean } = {}) {
   const queue: Prisma.ExpenseWhereInput = opts.financeQueue
-    ? { OR: [{ requestType: 'TOP_UP' }, { requestType: 'EXPENSE', paymentSource: 'MAIN_ACCOUNT' }] }
+    ? { requestType: { in: ['EXPENSE', 'TOP_UP'] } }
     : {};
   const rows = await prisma.expense.findMany({
     where: {

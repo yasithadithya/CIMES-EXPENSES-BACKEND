@@ -11,9 +11,11 @@ import {
 } from '../../../core/http';
 import { actorFrom, recordAudit } from '../../audit';
 import { syncAttachments } from '../../files';
+import { availableBalance, currentAccountOf } from '../accounts/service';
 import { postBankCharge } from '../bankCharges';
 import { BASE_CURRENCY, convert, needsRate, rateRequired, toLkr } from '../currency';
 import { relkrLines } from '../expenses/lines';
+import { formatLkr } from '../format';
 import { canPay } from '../expenses/service';
 
 export const PAYMENT_OWNER = 'PAYMENT';
@@ -29,7 +31,10 @@ function colomboDay(d: Date): string {
 export interface PaymentInput {
   version: number;
   paidAt: string;
-  /** Company account the money left from. Ignored for office-account expenses (their own account is used). */
+  /**
+   * Account the money left from. Expenses: Finance may choose any office or company account; an office
+   * account holder always pays from their own office account. Top-ups: a company account.
+   */
   bankAccountId?: string | null;
   slipOrTxnNo: string;
   /** The approved amount, in the request currency (confirmation). */
@@ -48,8 +53,11 @@ export interface PaymentInput {
 
 /**
  * Records the (single, full) payment of an APPROVED expense or top-up → PAID.
- * - Office-account expense: paid from that account, recorded by the submitter (or Finance).
- * - Company-account expense / top-up: Finance chooses the company account it was paid from.
+ * - Expense: Finance chooses the paying account (office or company), which may differ from the one it was
+ *   raised on; the expense then moves to the paying account so balances and reports follow the money.
+ *   The submitter of an office-account expense may pay it from their own office account.
+ *   Office accounts are checked against their available balance.
+ * - Top-up: Finance chooses the company account it was sent from.
  * Currency: the payment is stored in the paying account's currency. When it differs from the request
  * currency (e.g. an LKR top-up sent from a USD account) the rate converts it. For USD requests the
  * actual rate also replaces the request's estimate, so its LKR value matches the bank (the request's
@@ -81,15 +89,32 @@ export async function recordPayment(
     if (paidAt.getTime() > Date.now() + 5 * 60_000)
       throw fieldError('paidAt', 'Payment date cannot be in the future');
 
-    const fromOfficeAccount = e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT';
-    // A company-account expense raised on the desktop names the account that pays it.
-    const accountId = fromOfficeAccount ? e.bankAccountId : (e.payFromAccountId ?? input.bankAccountId);
-    if (!accountId) throw fieldError('bankAccountId', 'Choose the company account the payment was made from');
-    const account = await tx.bankAccount.findUnique({ where: { id: accountId } });
-    if (!account) throw fieldError('bankAccountId', 'Account not found');
-    if (!fromOfficeAccount && (account.type !== 'COMPANY' || !account.isActive)) {
-      throw fieldError('bankAccountId', 'Choose an active company account');
+    const isExpense = e.requestType === 'EXPENSE';
+    const finance = auth.permissions.has('expense.payment.record');
+    let accountId: string | null | undefined;
+    if (!isExpense) {
+      // Top-up: sent from a company account.
+      accountId = input.bankAccountId;
+    } else if (finance) {
+      // Finance may pay from any office or company account, not only the one the expense was raised on.
+      accountId =
+        input.bankAccountId ?? (e.paymentSource === 'USER_ACCOUNT' ? e.bankAccountId : e.payFromAccountId);
+    } else {
+      // Office-account holders pay their own expenses from their own office account.
+      const own = await currentAccountOf(tx, auth.user.id);
+      if (!own) throw fieldError('bankAccountId', 'No office account is assigned to you. Ask Finance to pay it.');
+      if (input.bankAccountId && input.bankAccountId !== own.id)
+        throw new ForbiddenError('You can only pay from your own office account');
+      accountId = own.id;
     }
+    if (!accountId) throw fieldError('bankAccountId', 'Choose the account the payment was made from');
+    const account = await tx.bankAccount.findUnique({ where: { id: accountId } });
+    if (!account || !account.isActive) throw fieldError('bankAccountId', 'Account not found or inactive');
+    if (!isExpense && account.type !== 'COMPANY')
+      throw fieldError('bankAccountId', 'Top-ups are sent from a company account');
+    // Office account expense: the expense is booked on the account that paid it (balances count
+    // Expense.bankAccountId for office accounts). Company account: counted through the payment.
+    const paidFromOffice = isExpense && account.type === 'USER';
 
     let rate: Prisma.Decimal | null = null;
     if (needsRate(e.currency, account.currency)) {
@@ -107,12 +132,33 @@ export async function recordPayment(
     }
     const amountLkr = account.currency === BASE_CURRENCY ? debited : toLkr(e.amount, e.currency, rate);
 
+    // Office accounts may not go below their available balance (this expense's own reservation aside).
+    if (paidFromOffice) {
+      const available = await availableBalance(tx, account, e.id);
+      const out = debited.plus(input.bankCharge ?? 0);
+      if (out.greaterThan(available)) {
+        throw new BusinessRuleError(
+          `The amount${input.bankCharge ? ' and bank charge are' : ' is'} more than the available balance of ${account.name} (${formatLkr(available)}). Top up the account or pay from another one.`,
+          { available: available.toFixed(2) },
+        );
+      }
+    }
+    const moved = isExpense
+      ? paidFromOffice
+        ? { paymentSource: 'USER_ACCOUNT' as const, bankAccountId: account.id, payFromAccountId: null }
+        : { paymentSource: 'MAIN_ACCOUNT' as const, bankAccountId: null, payFromAccountId: null }
+      : {};
+    const accountChanged =
+      isExpense &&
+      (moved.paymentSource !== e.paymentSource || (moved.bankAccountId ?? null) !== e.bankAccountId);
+
     const bumped = await tx.expense.updateMany({
       where: { id: expenseId, version: input.version, status: 'APPROVED' },
       data: {
         status: 'PAID',
         paidAt,
         version: { increment: 1 },
+        ...moved,
         // USD requests take the actual rate. LKR requests keep their amount (amountLkr = amount).
         ...(e.currency !== BASE_CURRENCY && rate ? { exchangeRate: rate, amountLkr } : {}),
       },
@@ -167,6 +213,8 @@ export async function recordPayment(
       entityId: expenseId,
       before: {
         status: e.status,
+        // Raised on one account, paid from another: keep where it was raised.
+        ...(accountChanged ? { paymentSource: e.paymentSource, bankAccountId: e.bankAccountId } : {}),
         ...(e.exchangeRate
           ? { exchangeRate: e.exchangeRate.toFixed(4), amountLkr: e.amountLkr.toFixed(2) }
           : {}),
@@ -174,6 +222,7 @@ export async function recordPayment(
       after: {
         status: 'PAID',
         referenceNo: e.referenceNo,
+        ...(accountChanged ? { paymentSource: moved.paymentSource } : {}),
         paidAt: paidAt.toISOString(),
         bankAccountId: account.id,
         bankName: payment.bankName,
