@@ -282,6 +282,74 @@ report(
 );
 
 report(
+  '/vat',
+  'VAT bills: paid expenses marked as VAT bills, with their VAT (18% of the bill) and LKR totals',
+  z.object({
+    totals: z.object({ count: z.number(), bills: z.string(), vat: z.string(), net: z.string() }),
+    rows: z.array(
+      z.object({
+        id: z.string(),
+        referenceNo: z.string().nullable(),
+        paidAt: z.string().datetime().nullable(),
+        expenseDate: z.string(),
+        payeeName: z.string(),
+        description: z.string(),
+        submittedBy: z.string(),
+        paidFrom: z.string(),
+        slipOrTxnNo: z.string(),
+        project: z.string().nullable(),
+        category: z.string(),
+        amount: z.string(),
+        currency: z.string(),
+        amountLkr: z.string(),
+        vatAmount: z.string(),
+        vatAmountLkr: z.string(),
+      }),
+    ),
+  }),
+  r.vatBills,
+  (d) => ({
+    headers: [
+      'Reference no.',
+      'Paid at',
+      'Bill date',
+      'Payee',
+      'Description',
+      'Project',
+      'Category',
+      'Raised by',
+      'Paid from',
+      'Slip / Txn no.',
+      'Currency',
+      'Bill amount',
+      'VAT (18%)',
+      'Bill amount (LKR)',
+      'VAT (LKR)',
+    ],
+    rows: [
+      ...d.rows.map((x) => [
+        x.referenceNo,
+        iso(x.paidAt),
+        x.expenseDate,
+        x.payeeName,
+        x.description,
+        x.project,
+        x.category,
+        x.submittedBy,
+        x.paidFrom,
+        x.slipOrTxnNo,
+        x.currency,
+        x.amount,
+        x.vatAmount,
+        x.amountLkr,
+        x.vatAmountLkr,
+      ]),
+      ['Total', '', '', '', '', '', '', '', '', '', '', '', '', d.totals.bills, d.totals.vat],
+    ],
+  }),
+);
+
+report(
   '/adjustments',
   'Posted adjustments: bank charges (debit) and interest (credit)',
   z.object({

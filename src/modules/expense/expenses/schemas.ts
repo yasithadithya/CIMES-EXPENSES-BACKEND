@@ -234,6 +234,10 @@ export const paymentSchema = z.object({
   amountLkr: z.string(),
   slipFileId: z.string().uuid().nullable(),
   bankAccount: accountRef.nullable(),
+  /** VAT bill: VAT is 18% of the bill, in the request currency and in LKR. */
+  isVat: z.boolean(),
+  vatAmount: z.string().nullable(),
+  vatAmountLkr: z.string().nullable(),
   recordedBy: userRef,
   createdAt: z.string().datetime(),
 });

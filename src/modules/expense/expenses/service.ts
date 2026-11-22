@@ -1017,6 +1017,9 @@ export async function getDetail(auth: AuthContext, id: string) {
           amountLkr: e.payment.amountLkr.toFixed(2),
           slipFileId: e.payment.slipFileId,
           bankAccount: accountRef(e.payment.bankAccount),
+          isVat: e.payment.isVat,
+          vatAmount: e.payment.vatAmount?.toFixed(2) ?? null,
+          vatAmountLkr: e.payment.vatAmountLkr?.toFixed(2) ?? null,
           recordedBy: users.get(e.payment.recordedById) ?? {
             id: e.payment.recordedById,
             fullName: 'Unknown',

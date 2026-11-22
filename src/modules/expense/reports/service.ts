@@ -390,6 +390,52 @@ export async function paidRegister(f: ReportFilters) {
 }
 
 /**
+ * VAT bills: paid expenses the payer marked as VAT bills, with their VAT (18% of the bill) and LKR totals.
+ * Dated by the payment date unless the expense or approval date is asked for.
+ */
+export async function vatBills(f: ReportFilters) {
+  const rows = await prisma.expense.findMany({
+    where: {
+      AND: [
+        buildWhere({ ...f, requestType: 'EXPENSE', status: ['PAID'] }),
+        { payment: { is: { isVat: true } } },
+      ],
+    },
+    include: listInclude,
+    orderBy: { paidAt: 'desc' },
+  });
+  const names = await submitterNames(rows.map((r) => r.submittedById));
+  let bills = ZERO;
+  let vat = ZERO;
+  const lines = rows.map((r) => {
+    const vatLkr = r.payment?.vatAmountLkr ?? ZERO;
+    bills = bills.plus(r.amountLkr);
+    vat = vat.plus(vatLkr);
+    return {
+      id: r.id,
+      referenceNo: r.referenceNo,
+      paidAt: r.payment?.paidAt ?? r.paidAt,
+      expenseDate: r.expenseDate.toISOString().slice(0, 10),
+      payeeName: r.payeeName,
+      description: r.description,
+      submittedBy: names.get(r.submittedById) ?? 'Unknown',
+      paidFrom: r.payment?.bankName ? `${r.payment.bankName} ${r.payment.accountRef ?? ''}`.trim() : '',
+      slipOrTxnNo: r.payment?.slipOrTxnNo ?? '',
+      amount: r.amount.toFixed(2),
+      currency: r.currency,
+      amountLkr: r.amountLkr.toFixed(2),
+      vatAmount: money(r.payment?.vatAmount),
+      vatAmountLkr: money(vatLkr),
+      ...lineLabels(r.lines, r),
+    };
+  });
+  return {
+    totals: { count: rows.length, bills: money(bills), vat: money(vat), net: money(bills.minus(vat)) },
+    rows: lines,
+  };
+}
+
+/**
  * Posted adjustments (bank charges = debit / money out, interest and other credits = credit / money in)
  * with totals per direction. `direction` limits it to one side; `accountType` to office or company accounts.
  * Dated by the bank statement date unless the payment (posting) date is asked for.
