@@ -522,6 +522,12 @@ model Payment {
   slipFileId    String?  @db.Uuid
   /// Account the money left from (office account, or a company account for main-account expenses and top-ups)
   bankAccountId String?  @db.Uuid
+  /// The bill is a VAT bill (ticked by the payer). VAT is a fixed share of the bill (see VAT_RATE).
+  isVat         Boolean  @default(false)
+  /// VAT on the bill, in the request currency (null unless isVat)
+  vatAmount     Decimal? @db.Decimal(14, 2)
+  /// vatAmount in LKR, at the payment's rate (null unless isVat)
+  vatAmountLkr  Decimal? @db.Decimal(14, 2)
   recordedById  String   @db.Uuid
   createdAt     DateTime @default(now())
 

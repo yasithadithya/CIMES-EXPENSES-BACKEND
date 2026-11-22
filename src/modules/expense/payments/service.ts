@@ -17,6 +17,7 @@ import { BASE_CURRENCY, convert, needsRate, rateRequired, toLkr } from '../curre
 import { relkrLines } from '../expenses/lines';
 import { formatLkr } from '../format';
 import { canPay } from '../expenses/service';
+import { vatOf } from '../vat';
 
 export const PAYMENT_OWNER = 'PAYMENT';
 
@@ -49,6 +50,8 @@ export interface PaymentInput {
    * money-out entry on the paying account, together with the payment.
    */
   bankCharge?: string | null;
+  /** Expenses only: the bill is a VAT bill. Its VAT (18% of the bill) is stored with the payment. */
+  isVat?: boolean;
 }
 
 /**
@@ -63,6 +66,8 @@ export interface PaymentInput {
  * actual rate also replaces the request's estimate, so its LKR value matches the bank (the request's
  * lines are re-based to the new LKR value).
  * A bank charge, when given, is posted on the paying account as a linked debit adjustment.
+ * A VAT bill (expenses only) keeps its VAT with the payment, for the VAT bills report. It is part of the
+ * bill, so balances and spend are unchanged.
  */
 export async function recordPayment(
   auth: AuthContext,
@@ -90,6 +95,7 @@ export async function recordPayment(
       throw fieldError('paidAt', 'Payment date cannot be in the future');
 
     const isExpense = e.requestType === 'EXPENSE';
+    if (input.isVat && !isExpense) throw fieldError('isVat', 'Only expense bills can be marked as VAT bills');
     const finance = auth.permissions.has('expense.payment.record');
     let accountId: string | null | undefined;
     if (!isExpense) {
@@ -131,6 +137,7 @@ export async function recordPayment(
       debited = given;
     }
     const amountLkr = account.currency === BASE_CURRENCY ? debited : toLkr(e.amount, e.currency, rate);
+    const vat = input.isVat ? { vatAmount: vatOf(e.amount), vatAmountLkr: vatOf(amountLkr) } : null;
 
     // Office accounts may not go below their available balance (this expense's own reservation aside).
     if (paidFromOffice) {
@@ -182,6 +189,9 @@ export async function recordPayment(
         exchangeRate: rate,
         amountLkr,
         slipFileId: input.slipFileId ?? null,
+        isVat: !!vat,
+        vatAmount: vat?.vatAmount ?? null,
+        vatAmountLkr: vat?.vatAmountLkr ?? null,
         recordedById: auth.user.id,
       },
     });
@@ -232,6 +242,9 @@ export async function recordPayment(
         currency: payment.currency,
         exchangeRate: rate?.toFixed(4) ?? null,
         amountLkr: amountLkr.toFixed(2),
+        ...(vat
+          ? { isVat: true, vatAmount: vat.vatAmount.toFixed(2), vatAmountLkr: vat.vatAmountLkr.toFixed(2) }
+          : {}),
         ...(charge
           ? { bankCharge: charge.amount.toFixed(2), bankChargeReferenceNo: charge.referenceNo }
           : {}),
