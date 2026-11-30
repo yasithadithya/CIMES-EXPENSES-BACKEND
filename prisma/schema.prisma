@@ -284,6 +284,8 @@ enum ExpenseStatus {
   PENDING_APPROVAL
   RETURNED
   APPROVED
+  /// Expenses only: part of the amount is paid, the rest is still to pay
+  PARTIALLY_PAID
   PAID
   REJECTED
   CANCELLED
@@ -370,6 +372,9 @@ model Expense {
   exchangeRate        Decimal?             @db.Decimal(12, 4)
   /// `amount` in LKR (= amount for LKR). Used for approval bands, reports and LKR account balances.
   amountLkr           Decimal              @db.Decimal(14, 2)
+  /// Paid so far (sum of the payments), in `currency` and in LKR. Expenses and top-ups only.
+  paidAmount          Decimal              @default(0) @db.Decimal(14, 2)
+  paidAmountLkr       Decimal              @default(0) @db.Decimal(14, 2)
   description         String
   payeeName           String
   payeeDetails        String?
@@ -398,7 +403,7 @@ model Expense {
   bankCharges    Expense[]             @relation("BankCharge")
   lines          ExpenseLine[]
   steps          ExpenseApprovalStep[]
-  payment        Payment?
+  payments       Payment[]
 
   @@index([status])
   @@index([bankAccountId, status])
@@ -507,11 +512,13 @@ model ReferenceSequence {
 
 model Payment {
   id            String   @id @default(uuid()) @db.Uuid
-  expenseId     String   @unique @db.Uuid
+  expenseId     String   @db.Uuid
   paidAt        DateTime
   bankName      String
   accountRef    String?
   slipOrTxnNo   String
+  /// The part of the request this payment covers, in the request currency (all of it unless split)
+  requestAmount Decimal  @db.Decimal(14, 2)
   /// What left the account, in the account's currency (`currency`)
   amount        Decimal  @db.Decimal(14, 2)
   currency      String   @default("LKR")
@@ -524,7 +531,7 @@ model Payment {
   bankAccountId String?  @db.Uuid
   /// The bill is a VAT bill (ticked by the payer). VAT is a fixed share of the bill (see VAT_RATE).
   isVat         Boolean  @default(false)
-  /// VAT on the bill, in the request currency (null unless isVat)
+  /// VAT on the whole bill (even on a part payment), in the request currency (null unless isVat)
   vatAmount     Decimal? @db.Decimal(14, 2)
   /// vatAmount in LKR, at the payment's rate (null unless isVat)
   vatAmountLkr  Decimal? @db.Decimal(14, 2)
@@ -533,6 +540,9 @@ model Payment {
 
   expense     Expense      @relation(fields: [expenseId], references: [id])
   bankAccount BankAccount? @relation(fields: [bankAccountId], references: [id])
+
+  @@index([expenseId])
+  @@index([bankAccountId])
 }
 
 // ───────────────────────────── Bank accounts ─────────────────────────────

@@ -9,13 +9,13 @@ import { BASE_CURRENCY, type Currency } from '../currency';
  * Office (USER) and company (COMPANY) bank accounts.
  *
  * Balance of an account = opening balance
- *   + paid top-ups received − paid expenses − posted debit adjustments + posted credit adjustments
- *   − payments made from it (company accounts: company-account expenses and top-ups sent to office accounts)
+ *   + paid top-ups received − posted debit adjustments + posted credit adjustments
+ *   − payments made from it (expenses, in full or in part, and top-ups sent to office accounts)
  *   + posted transfers received (toAmount) − posted transfers sent (amount)
  *   + posted project income received.
  * Automatic bank charges (on payments and transfers) are ordinary posted debit adjustments.
  * "Committed" = expenses, debit adjustments and transfers out (with their bank charge) still pending approval
- * or approved but not yet paid.
+ * or approved but not yet paid (for a part-paid expense, the part still to pay).
  * Available = balance − committed (what a new expense is checked against).
  *
  * All figures are in the account's own currency. Office accounts are LKR, so their entries count at
@@ -25,17 +25,22 @@ import { BASE_CURRENCY, type Currency } from '../currency';
  */
 
 const ZERO = new Prisma.Decimal(0);
-const OPEN: ('PENDING_APPROVAL' | 'APPROVED')[] = ['PENDING_APPROVAL', 'APPROVED'];
+type OpenStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'PARTIALLY_PAID';
+const OPEN: OpenStatus[] = ['PENDING_APPROVAL', 'APPROVED', 'PARTIALLY_PAID'];
 
 /**
- * Paid requests whose money left the account stored on the payment (company-account expenses and top-ups).
- * Office-account expenses also store their account on the payment, but they are already counted
- * through Expense.bankAccountId, so they are left out.
+ * Posted entries of the account they are booked on. Paid expenses are left out: their money is counted
+ * payment by payment, on the account each payment was made from.
  */
-export const PAID_FROM_PAYMENT_ACCOUNT: Prisma.ExpenseWhereInput = {
+export const POSTED_ON_OWN_ACCOUNT: Prisma.ExpenseWhereInput = {
   status: 'PAID',
-  NOT: { requestType: 'EXPENSE', paymentSource: 'USER_ACCOUNT' },
+  requestType: { not: 'EXPENSE' },
 };
+
+/** True when the payment covers only a part of the request. */
+export function isPartPayment(p: { requestAmount: Prisma.Decimal }, e: { amount: Prisma.Decimal }): boolean {
+  return p.requestAmount.lessThan(e.amount);
+}
 
 export interface AccountTotals {
   balance: Prisma.Decimal;
@@ -108,7 +113,7 @@ function totalsDto(a: Pick<BankAccount, 'openingBalance'>, t: AccountTotals | un
   };
 }
 
-/** Balances for several accounts in one query. `excludeExpenseId` leaves one entry out (the one being edited). */
+/** Balances for several accounts in one query. `excludeExpenseId` leaves out what one entry has committed (the one being edited or paid). */
 export async function computeTotals(db: Db, accounts: AccountRef[], excludeExpenseId?: string) {
   const result = new Map<string, AccountTotals>();
   const byId = new Map(accounts.map((a) => [a.id, a]));
@@ -121,12 +126,23 @@ export async function computeTotals(db: Db, accounts: AccountRef[], excludeExpen
       status: { in: ['PAID', ...OPEN] },
       ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}),
     },
-    _sum: { amount: true, amountLkr: true, toAmount: true },
+    _sum: { amount: true, amountLkr: true, toAmount: true, paidAmount: true, paidAmountLkr: true },
   });
   for (const g of groups) {
     const t = g.bankAccountId ? result.get(g.bankAccountId) : undefined;
     const account = g.bankAccountId ? byId.get(g.bankAccountId) : undefined;
     if (!t || !account) continue;
+    if (g.requestType === 'EXPENSE') {
+      // Paid parts are counted through their payments; only the part still to pay is committed here.
+      if (g.status !== 'PAID')
+        t.committed = t.committed.plus(
+          inAccountCurrency(account, {
+            amount: (g._sum.amount ?? ZERO).minus(g._sum.paidAmount ?? ZERO),
+            amountLkr: (g._sum.amountLkr ?? ZERO).minus(g._sum.paidAmountLkr ?? ZERO),
+          }),
+        );
+      continue;
+    }
     // A transfer is received as toAmount, already in the receiving account's currency.
     const sum =
       g.requestType === 'TRANSFER'
@@ -169,12 +185,8 @@ export async function computeTotals(db: Db, accounts: AccountRef[], excludeExpen
   }
   const paidOut = await db.payment.groupBy({
     by: ['bankAccountId'],
-    where: {
-      bankAccountId: { in: accounts.map((a) => a.id) },
-      expense: {
-        is: { ...PAID_FROM_PAYMENT_ACCOUNT, ...(excludeExpenseId ? { id: { not: excludeExpenseId } } : {}) },
-      },
-    },
+    // Money already gone always counts, also for `excludeExpenseId` (earlier parts of a split payment).
+    where: { bankAccountId: { in: accounts.map((a) => a.id) } },
     _sum: { amount: true },
   });
   for (const g of paidOut) {
@@ -193,7 +205,7 @@ export async function currentAccountOf(db: Db, userId: string) {
   return a?.account ?? null;
 }
 
-/** Available balance of an account, optionally ignoring one entry. */
+/** Available balance of an account, optionally ignoring what one entry has committed. */
 export async function availableBalance(
   db: Db,
   account: AccountRef,
@@ -263,8 +275,8 @@ export async function mine(userId: string) {
 
 /**
  * Account summary + ledger for holders and for account.view.all / account.manage.
- * Office accounts: top-ups received, expenses and adjustments. Company accounts: adjustments, plus the
- * company-account expenses and top-ups paid from them. Both: transfers and project income received.
+ * Top-ups received, adjustments, transfers and project income, plus every payment made from the account
+ * (expenses, in full or in part, and top-ups sent).
  */
 export async function detail(auth: AuthContext, id: string) {
   const a = await prisma.bankAccount.findUnique({ where: { id }, include: holderInclude });
@@ -272,23 +284,29 @@ export async function detail(auth: AuthContext, id: string) {
     throw new NotFoundError('Account not found');
   const totals = await computeTotals(prisma, [a]);
 
-  const [posted, open] = await Promise.all([
+  const [posted, payments, open] = await Promise.all([
     prisma.expense.findMany({
       where: {
-        status: 'PAID',
-        OR: [
-          { bankAccountId: id },
-          { fromAccountId: id },
-          { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: id } } }] },
-        ],
+        ...POSTED_ON_OWN_ACCOUNT,
+        OR: [{ bankAccountId: id }, { fromAccountId: id }],
       },
       include: {
         category: { select: { name: true } },
         bankAccount: { select: { name: true, accountNumber: true } },
         fromAccount: { select: { name: true, accountNumber: true } },
-        payment: { select: { amount: true, currency: true, exchangeRate: true } },
       },
-      orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }],
+    }),
+    prisma.payment.findMany({
+      where: { bankAccountId: id },
+      include: {
+        expense: {
+          include: {
+            category: { select: { name: true } },
+            bankAccount: { select: { name: true, accountNumber: true } },
+            fromAccount: { select: { name: true, accountNumber: true } },
+          },
+        },
+      },
     }),
     prisma.expense.findMany({
       where: { OR: [{ bankAccountId: id }, { fromAccountId: id }], status: { in: OPEN } },
@@ -301,7 +319,7 @@ export async function detail(auth: AuthContext, id: string) {
     }),
   ]);
   const users = await prisma.user.findMany({
-    where: { id: { in: [...new Set([...posted, ...open].map((e) => e.submittedById))] } },
+    where: { id: { in: [...new Set([...posted, ...payments.map((p) => p.expense), ...open].map((e) => e.submittedById))] } },
     select: { id: true, fullName: true },
   });
   const names = new Map(users.map((u) => [u.id, u.fullName]));
@@ -313,12 +331,23 @@ export async function detail(auth: AuthContext, id: string) {
       ? `Transfer from ${e.fromAccount ? acct(e.fromAccount) : 'another account'} · ${e.description}`
       : `Transfer to ${e.bankAccount ? acct(e.bankAccount) : 'another account'} · ${e.description}`;
 
+  // One movement per posted entry, and one per payment made from this account.
+  const movements = [
+    ...posted.map((e) => ({ e, payment: null, at: e.paidAt, recorded: e.createdAt })),
+    ...payments.map((p) => ({ e: p.expense, payment: p, at: p.paidAt, recorded: p.createdAt })),
+  ].sort(
+    (x, y) =>
+      (x.at?.getTime() ?? 0) - (y.at?.getTime() ?? 0) ||
+      x.e.createdAt.getTime() - y.e.createdAt.getTime() ||
+      x.recorded.getTime() - y.recorded.getTime(),
+  );
+
   let running = a.openingBalance;
-  const entries = posted.map((e) => {
+  const entries = movements.map(({ e, payment, at }) => {
     // A top-up is money in for the office account it went to, money out for the company account it was paid from.
     // A transfer is money in for the receiving account (bankAccountId), money out for the sender (fromAccountId).
     // Project income is money in for the account that received it.
-    const own = e.bankAccountId === id;
+    const own = !payment && e.bankAccountId === id;
     const isTransfer = e.requestType === 'TRANSFER';
     const credit =
       own &&
@@ -334,7 +363,7 @@ export async function detail(auth: AuthContext, id: string) {
         : e.amount
       : own
         ? inAccountCurrency(a, e)
-        : (e.payment?.amount ?? e.amount);
+        : (payment?.amount ?? e.amount);
     running = credit ? running.plus(amount) : running.minus(amount);
     // The other side of a cross-currency transfer, shown as the "original" amount.
     const transferOther =
@@ -347,7 +376,7 @@ export async function detail(auth: AuthContext, id: string) {
         : null;
     return {
       id: e.id,
-      date: e.paidAt,
+      date: at,
       referenceNo: e.referenceNo,
       requestType: e.requestType,
       adjustmentDirection: e.adjustmentDirection,
@@ -356,7 +385,9 @@ export async function detail(auth: AuthContext, id: string) {
         ? transferText(e)
         : !own && e.requestType === 'TOP_UP' && e.bankAccount
           ? `Top-up to ${acct(e.bankAccount)}`
-          : e.description,
+          : payment && isPartPayment(payment, e)
+            ? `${e.description} (part payment)`
+            : e.description,
       payeeName: e.payeeName,
       submittedBy: names.get(e.submittedById) ?? 'Unknown',
       debit: credit ? null : amount.toFixed(2),
@@ -366,9 +397,9 @@ export async function detail(auth: AuthContext, id: string) {
         ? transferOther
         : e.currency !== a.currency
           ? {
-              amount: e.amount.toFixed(2),
+              amount: (payment?.requestAmount ?? e.amount).toFixed(2),
               currency: e.currency,
-              exchangeRate: (e.payment?.exchangeRate ?? e.exchangeRate)?.toFixed(4) ?? null,
+              exchangeRate: (payment?.exchangeRate ?? e.exchangeRate)?.toFixed(4) ?? null,
             }
           : null,
     };
@@ -386,13 +417,19 @@ export async function detail(auth: AuthContext, id: string) {
         referenceNo: e.referenceNo,
         requestType: e.requestType,
         adjustmentDirection: e.adjustmentDirection,
-        status: e.status as 'PENDING_APPROVAL' | 'APPROVED',
+        status: e.status as OpenStatus,
         category: e.category.name,
         description: isTransfer ? transferText(e) : e.description,
         submittedBy: names.get(e.submittedById) ?? 'Unknown',
-        amount: (isTransfer ? (own ? (e.toAmount ?? e.amount) : e.amount) : inAccountCurrency(a, e)).toFixed(
-          2,
-        ),
+        amount: (isTransfer
+          ? own
+            ? (e.toAmount ?? e.amount)
+            : e.amount
+          : inAccountCurrency(a, {
+              amount: e.amount.minus(e.paidAmount),
+              amountLkr: e.amountLkr.minus(e.paidAmountLkr),
+            })
+        ).toFixed(2),
         /** Money expected in (top-ups, transfers and income received) rather than committed out. */
         incoming:
           e.requestType === 'TOP_UP' ||

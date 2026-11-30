@@ -10,7 +10,8 @@ import { isEligible } from '../approvals/engine';
  * - expense.view.all
  * - entries on an account: its current holders, account.view.all, account.manage
  * - approvers: acted on a step, or eligible at the current level
- * - payment recorders: APPROVED / PAID requests
+ * - holders of an office account that paid part of it
+ * - payment recorders: APPROVED / PARTIALLY_PAID / PAID requests
  */
 export async function canViewExpense(
   auth: AuthContext,
@@ -35,7 +36,17 @@ export async function canViewExpense(
     if (p.has('account.view.all') || p.has('account.manage')) return true;
     for (const id of accountIds) if (await isHolder(prisma, id, auth.user.id)) return true;
   }
-  if (p.has('expense.payment.record') && (e.status === 'APPROVED' || e.status === 'PAID')) return true;
+  if (p.has('expense.payment.record') && ['APPROVED', 'PARTIALLY_PAID', 'PAID'].includes(e.status)) return true;
+  // Split payments: the paying accounts need not be the account it is booked on.
+  if (e.status === 'PARTIALLY_PAID' || e.status === 'PAID') {
+    const paidBy = await prisma.payment.count({
+      where: {
+        expenseId: e.id,
+        bankAccount: { assignments: { some: { userId: auth.user.id, unassignedAt: null } } },
+      },
+    });
+    if (paidBy > 0) return true;
+  }
   if (p.has('expense.approve')) {
     const acted = await prisma.expenseApprovalStep.count({
       where: { expenseId: e.id, actedById: auth.user.id },
