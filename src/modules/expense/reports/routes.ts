@@ -178,6 +178,10 @@ report(
       amount: z.string(),
       currency: z.string(),
       amountLkr: z.string(),
+      status: expenseStatus,
+      paidAmount: z.string(),
+      remainingAmount: z.string(),
+      remainingLkr: z.string(),
       version: z.number(),
     }),
   ),
@@ -197,6 +201,9 @@ report(
       'Currency',
       'Amount',
       'Amount (LKR)',
+      'Paid so far',
+      'Still to pay',
+      'Still to pay (LKR)',
     ],
     rows: d.map((x) => [
       x.referenceNo,
@@ -212,16 +219,22 @@ report(
       x.currency,
       x.amount,
       x.amountLkr,
+      x.paidAmount,
+      x.remainingAmount,
+      x.remainingLkr,
     ]),
   }),
 );
 
 report(
   '/paid-register',
-  'Paid register (reference no., date, bank, slip/txn no.)',
+  'Paid register: one row per payment (reference no., date, bank, slip/txn no.)',
   z.array(
     z.object({
       id: z.string(),
+      paymentId: z.string(),
+      /** The payment covers only a part of the request */
+      partPayment: z.boolean(),
       referenceNo: z.string().nullable(),
       paidAt: z.string().datetime().nullable(),
       bankName: z.string(),
@@ -259,6 +272,7 @@ report(
       'Submitted by',
       'Project',
       'Category',
+      'Part payment',
     ],
     rows: d.map((x) => [
       x.referenceNo,
@@ -277,6 +291,7 @@ report(
       x.submittedBy,
       x.project,
       x.category,
+      x.partPayment ? 'Yes' : '',
     ]),
   }),
 );

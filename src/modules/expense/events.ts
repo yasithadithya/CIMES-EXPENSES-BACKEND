@@ -11,6 +11,8 @@ declare module '../../core/events' {
     'expense.approved': ExpenseEventBase & { referenceNo: string };
     'expense.rejected': ExpenseEventBase & { comment: string };
     'expense.returned': ExpenseEventBase & { comment: string };
+    /** Part of the expense was paid (`part`, request currency); the rest is still to pay. */
+    'expense.partiallyPaid': ExpenseEventBase & { part: string };
     'expense.paid': ExpenseEventBase;
     'expense.cancelled': ExpenseEventBase & { reason: string };
   }

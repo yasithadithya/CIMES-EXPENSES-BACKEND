@@ -104,6 +104,8 @@ async function toSummaries(rows: SummaryRow[]) {
     currency: r.currency,
     exchangeRate: r.exchangeRate?.toFixed(4) ?? null,
     amountLkr: r.amountLkr.toFixed(2),
+    paidAmount: r.paidAmount.toFixed(2),
+    remainingAmount: (r.status === 'PAID' ? new Prisma.Decimal(0) : r.amount.minus(r.paidAmount)).toFixed(2),
     description: r.description,
     payeeName: r.payeeName,
     status: r.status,
@@ -799,6 +801,9 @@ export async function approvalAction(
   return getDetail(auth, id);
 }
 
+/** Statuses in which a payment can be recorded (PARTIALLY_PAID: the rest of a split payment). */
+export const PAYABLE_STATUSES: ExpenseStatus[] = ['APPROVED', 'PARTIALLY_PAID'];
+
 /**
  * Who records the payment: the submitter for expenses paid from their office account (Finance may also do it);
  * Finance for company-account expenses and top-ups. Adjustments, transfers and income are posted on approval and never paid.
@@ -936,7 +941,7 @@ export async function getDetail(auth: AuthContext, id: string) {
       },
       parent: { select: { id: true, referenceNo: true } },
       steps: { orderBy: [{ cycle: 'asc' }, { levelNo: 'asc' }] },
-      payment: { include: { bankAccount: accountRefSelect } },
+      payments: { include: { bankAccount: accountRefSelect }, orderBy: { createdAt: 'asc' } },
     },
   });
   // 404 (not 403) so IDs of other people's expenses are not confirmed.
@@ -950,7 +955,7 @@ export async function getDetail(auth: AuthContext, id: string) {
   const users = await userRefs([
     ...e.steps.map((s) => s.actedById),
     ...audits.map((a) => a.actorId),
-    e.payment?.recordedById,
+    ...e.payments.map((p) => p.recordedById),
   ]);
   const attachments = await listForOwner(prisma, EXPENSE_OWNER, id);
 
@@ -961,6 +966,26 @@ export async function getDetail(auth: AuthContext, id: string) {
     const step = e.steps.find((s) => s.cycle === e.currentCycle && s.levelNo === e.currentLevel);
     canApprove = !!step && (await isEligible(prisma, step, e.submittedById, auth.user.id));
   }
+
+  const payments = e.payments.map((p) => ({
+    id: p.id,
+    paidAt: p.paidAt,
+    bankName: p.bankName,
+    accountRef: p.accountRef,
+    slipOrTxnNo: p.slipOrTxnNo,
+    requestAmount: p.requestAmount.toFixed(2),
+    amount: p.amount.toFixed(2),
+    currency: p.currency,
+    exchangeRate: p.exchangeRate?.toFixed(4) ?? null,
+    amountLkr: p.amountLkr.toFixed(2),
+    slipFileId: p.slipFileId,
+    bankAccount: accountRef(p.bankAccount),
+    isVat: p.isVat,
+    vatAmount: p.vatAmount?.toFixed(2) ?? null,
+    vatAmountLkr: p.vatAmountLkr?.toFixed(2) ?? null,
+    recordedBy: users.get(p.recordedById) ?? { id: p.recordedById, fullName: 'Unknown' },
+    createdAt: p.createdAt,
+  }));
 
   return {
     ...summary!,
@@ -1004,29 +1029,8 @@ export async function getDetail(auth: AuthContext, id: string) {
       actedAt: s.actedAt,
       comment: s.comment,
     })),
-    payment: e.payment
-      ? {
-          id: e.payment.id,
-          paidAt: e.payment.paidAt,
-          bankName: e.payment.bankName,
-          accountRef: e.payment.accountRef,
-          slipOrTxnNo: e.payment.slipOrTxnNo,
-          amount: e.payment.amount.toFixed(2),
-          currency: e.payment.currency,
-          exchangeRate: e.payment.exchangeRate?.toFixed(4) ?? null,
-          amountLkr: e.payment.amountLkr.toFixed(2),
-          slipFileId: e.payment.slipFileId,
-          bankAccount: accountRef(e.payment.bankAccount),
-          isVat: e.payment.isVat,
-          vatAmount: e.payment.vatAmount?.toFixed(2) ?? null,
-          vatAmountLkr: e.payment.vatAmountLkr?.toFixed(2) ?? null,
-          recordedBy: users.get(e.payment.recordedById) ?? {
-            id: e.payment.recordedById,
-            fullName: 'Unknown',
-          },
-          createdAt: e.payment.createdAt,
-        }
-      : null,
+    payments,
+    payment: payments.at(-1) ?? null,
     timeline: audits.map((a) => ({
       id: a.id,
       action: a.action,
@@ -1041,7 +1045,7 @@ export async function getDetail(auth: AuthContext, id: string) {
       discard: editable,
       approve: canApprove,
       cancel: e.status === 'APPROVED' && auth.permissions.has('expense.cancel'),
-      pay: e.status === 'APPROVED' && canPay(auth, e),
+      pay: PAYABLE_STATUSES.includes(e.status) && canPay(auth, e),
     },
   };
 }

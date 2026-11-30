@@ -61,7 +61,8 @@ m.route({
 m.route({
   method: 'get',
   path: '/awaiting-payment',
-  summary: 'Approved expenses (office and company account) and top-ups not yet paid (oldest first, with age)',
+  summary:
+    'Approved expenses (office and company account) and top-ups not yet fully paid (oldest first, with age)',
   access: { all: ['expense.payment.record'] },
   query: z.object({ q: z.string().trim().max(100).optional() }),
   response: z.array(
@@ -80,6 +81,11 @@ m.route({
       amount: z.string(),
       currency: z.string(),
       amountLkr: z.string(),
+      status: expenseStatus,
+      /** Paid so far / still to pay (request currency), and still to pay in LKR. */
+      paidAmount: z.string(),
+      remainingAmount: z.string(),
+      remainingLkr: z.string(),
       version: z.number(),
     }),
   ),
@@ -221,7 +227,7 @@ m.route({
   method: 'post',
   path: '/:id/payment',
   summary:
-    'Record the payment of an APPROVED expense or top-up (→ PAID). Office-account expenses: the submitter.',
+    'Record a payment of an approved expense or top-up (→ PAID). An expense may be paid in parts (→ PARTIALLY_PAID until complete). Office-account expenses: the submitter.',
   access: { any: ['expense.payment.record', 'expense.create', 'expense.create.anyAccount'] },
   params: idParams,
   body: z.object({
@@ -230,6 +236,7 @@ m.route({
     /** Company account paid from (not needed for office-account expenses) */
     bankAccountId: z.string().uuid().nullable().optional(),
     slipOrTxnNo: z.string().trim().min(2).max(100),
+    /** In the request currency. Expenses: at most what is still to pay (less = part payment). Top-ups: the full amount. */
     amount: z
       .union([z.number(), z.string()])
       .transform((v) => (typeof v === 'number' ? v.toString() : v.trim()))
@@ -247,7 +254,7 @@ m.route({
      * "Bank charges" entry on the paying account (no separate approval).
      */
     bankCharge: moneyInput.nullable().optional(),
-    /** Expenses only: the bill is a VAT bill (VAT = 18% of the bill, kept for the VAT bills report). */
+    /** Expenses only: the bill is a VAT bill (VAT = 18% of the whole bill, kept once for the VAT bills report). */
     isVat: z.boolean().optional(),
   }),
   response: expenseDetailSchema,

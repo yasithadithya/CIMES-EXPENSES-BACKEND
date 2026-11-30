@@ -165,11 +165,11 @@ m.route({
         referenceNo: z.string().nullable(),
         requestType,
         adjustmentDirection: direction.nullable(),
-        status: z.enum(['PENDING_APPROVAL', 'APPROVED']),
+        status: z.enum(['PENDING_APPROVAL', 'APPROVED', 'PARTIALLY_PAID']),
         category: z.string(),
         description: z.string(),
         submittedBy: z.string(),
-        /** In the account's currency (the LKR value for a USD expense from an office account) */
+        /** Still to pay, in the account's currency (the LKR value for a USD expense from an office account) */
         amount: z.string(),
         /** True for money expected in (top-ups, transfers and income received, credits); false for commitments out. */
         incoming: z.boolean(),

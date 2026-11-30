@@ -1,6 +1,6 @@
 import { prisma } from '../../core/db';
 import { events } from '../../core/events';
-import { formatWithLkr } from './format';
+import { formatMoney, formatWithLkr } from './format';
 import { notify } from '../notifications';
 import { eligibleApproverIds } from './approvals/engine';
 import { REQUEST_TYPE_LABEL } from './shared';
@@ -160,6 +160,29 @@ export function registerExpenseNotifications(): void {
       type: 'expense.awaiting_payment',
       title: `${e.requestType === 'TOP_UP' ? 'Ready for transfer' : 'Ready for payment'} · ${referenceNo}`,
       body: `${summary(e)}. Use reference ${referenceNo} on the bank ${e.requestType === 'TOP_UP' ? 'transfer' : 'payment'}.`,
+      link: `/payments/${e.id}`,
+    });
+  });
+
+  events.on('expense.partiallyPaid', async ({ expenseId, actorId, part }) => {
+    const e = await load(expenseId);
+    // Skipped when the rest was paid in the meantime.
+    if (!e || e.status !== 'PARTIALLY_PAID') return;
+    const body = `${formatMoney(part, e.currency)} of ${summary(e)} has been paid. ${formatMoney(e.amount.minus(e.paidAmount), e.currency)} is still to be paid.`;
+    if (e.submittedById !== actorId) {
+      await notify([e.submittedById], {
+        type: 'expense.partially_paid',
+        title: `${label(e)} partially paid · ${e.referenceNo ?? ''}`.trim(),
+        body,
+        link: `/m/expenses/${e.id}`,
+      });
+      return;
+    }
+    // Paid in part by the submitter from their office account: Finance may have to pay the rest.
+    await notify(await paymentRecorders(actorId), {
+      type: 'expense.awaiting_payment',
+      title: `Balance to pay · ${e.referenceNo ?? ''}`.trim(),
+      body,
       link: `/payments/${e.id}`,
     });
   });

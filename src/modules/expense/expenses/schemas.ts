@@ -8,6 +8,7 @@ export const expenseStatus = z.enum([
   'PENDING_APPROVAL',
   'RETURNED',
   'APPROVED',
+  'PARTIALLY_PAID',
   'PAID',
   'REJECTED',
   'CANCELLED',
@@ -206,6 +207,9 @@ export const expenseSummarySchema = z.object({
   exchangeRate: z.string().nullable(),
   /** The amount in LKR (approval bands and reports use this). */
   amountLkr: z.string(),
+  /** Paid so far and still to pay, in the request currency (an expense can be paid in parts). */
+  paidAmount: z.string(),
+  remainingAmount: z.string(),
   description: z.string(),
   payeeName: z.string(),
   status: expenseStatus,
@@ -227,6 +231,8 @@ export const paymentSchema = z.object({
   bankName: z.string(),
   accountRef: z.string().nullable(),
   slipOrTxnNo: z.string(),
+  /** The part of the request this payment covers, in the request currency. */
+  requestAmount: z.string(),
   /** What left the account, in the account's currency. */
   amount: z.string(),
   currency: z.string(),
@@ -234,7 +240,7 @@ export const paymentSchema = z.object({
   amountLkr: z.string(),
   slipFileId: z.string().uuid().nullable(),
   bankAccount: accountRef.nullable(),
-  /** VAT bill: VAT is 18% of the bill, in the request currency and in LKR. */
+  /** VAT bill: VAT is 18% of the whole bill (also when paid in parts), in the request currency and in LKR. */
   isVat: z.boolean(),
   vatAmount: z.string().nullable(),
   vatAmountLkr: z.string().nullable(),
@@ -273,6 +279,9 @@ export const expenseDetailSchema = expenseSummarySchema.extend({
   parent: z.object({ id: z.string().uuid(), referenceNo: z.string().nullable() }).nullable(),
   attachments: z.array(fileSchema),
   steps: z.array(stepSchema),
+  /** Every payment, oldest first (several when paid in parts). */
+  payments: z.array(paymentSchema),
+  /** The latest payment. */
   payment: paymentSchema.nullable(),
   timeline: z.array(timelineEntrySchema),
   /** What the caller may do now (UX hints; the server re-checks every action). */

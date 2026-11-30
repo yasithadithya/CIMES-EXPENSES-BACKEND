@@ -1,12 +1,14 @@
 import { Prisma, type ExpenseStatus } from '@prisma/client';
 import type { AuthContext } from '../../../core/auth';
 import { prisma } from '../../../core/db';
-import { PAID_FROM_PAYMENT_ACCOUNT } from '../accounts/service';
+import { POSTED_ON_OWN_ACCOUNT, isPartPayment } from '../accounts/service';
 import { BASE_CURRENCY } from '../currency';
 import { lineLabels } from '../expenses/lines';
 import { pendingForApprover } from '../expenses/service';
 
-export const SPEND_STATUSES: ExpenseStatus[] = ['APPROVED', 'PAID'];
+export const SPEND_STATUSES: ExpenseStatus[] = ['APPROVED', 'PARTIALLY_PAID', 'PAID'];
+/** Approved and something is still to pay. */
+const UNPAID_STATUSES: ExpenseStatus[] = ['APPROVED', 'PARTIALLY_PAID'];
 
 /**
  * Company spend = expenses (from any account) + debit adjustments (bank charges).
@@ -60,10 +62,11 @@ export function buildWhere(
   if (spendOnly) and.push(SPEND_WHERE);
   if (f.paymentSource) and.push({ paymentSource: f.paymentSource });
   // The request's own account (office account, top-up target, adjusted account) or the account it was paid from
-  // (company-account expenses and top-ups have the paying company account only on the payment).
+  // (company-account expenses and top-ups have the paying company account only on the payment; a split
+  // expense may have been paid from several accounts).
   if (f.bankAccountId)
     and.push({
-      OR: [{ bankAccountId: f.bankAccountId }, { payment: { is: { bankAccountId: f.bankAccountId } } }],
+      OR: [{ bankAccountId: f.bankAccountId }, { payments: { some: { bankAccountId: f.bankAccountId } } }],
     });
   const statuses = f.status?.length ? f.status : defaultStatuses;
   if (statuses?.length) and.push({ status: { in: statuses } });
@@ -295,7 +298,6 @@ const listInclude = {
   bankAccount: { select: { name: true, accountNumber: true } },
   category: { select: { code: true, name: true } },
   lines: lineLabelInclude,
-  payment: true,
 } as const;
 
 async function submitterNames(ids: string[]) {
@@ -306,9 +308,8 @@ async function submitterNames(ids: string[]) {
   return new Map(users.map((u) => [u.id, u.fullName]));
 }
 
-/** Approved but not yet paid, oldest first, with age in days. */
 /**
- * Approved but not yet paid, oldest first, with age in days.
+ * Approved but not yet (fully) paid, oldest first, with age in days and what is still to pay.
  * financeQueue: everything Finance may pay: every approved expense (office or company account; Finance can
  * pay from any account) and top-ups.
  */
@@ -324,7 +325,7 @@ export async function unpaid(f: ReportFilters, opts: { financeQueue?: boolean } 
           status: undefined,
           dateBasis: f.dateBasis === 'paidAt' ? 'approvedAt' : f.dateBasis,
         }),
-        { status: 'APPROVED' },
+        { status: { in: UNPAID_STATUSES } },
         queue,
       ],
     },
@@ -347,42 +348,69 @@ export async function unpaid(f: ReportFilters, opts: { financeQueue?: boolean } 
     amount: r.amount.toFixed(2),
     currency: r.currency,
     amountLkr: r.amountLkr.toFixed(2),
+    status: r.status,
+    paidAmount: r.paidAmount.toFixed(2),
+    remainingAmount: r.amount.minus(r.paidAmount).toFixed(2),
+    remainingLkr: r.amountLkr.minus(r.paidAmountLkr).toFixed(2),
     version: r.version,
   }));
 }
 
-/** Paid register: reference no., paid date, bank, slip/txn no. */
+/**
+ * Paid register: reference no., paid date, bank, slip/txn no. One row per payment, so an expense paid in
+ * parts has several rows, each with its own date, account and amount (also while it is only partly paid).
+ */
 export async function paidRegister(f: ReportFilters) {
-  const rows = await prisma.expense.findMany({
+  const byApproval = f.dateBasis === 'approvedAt';
+  const rows = await prisma.payment.findMany({
     where: {
-      AND: [
-        buildWhere({
-          ...f,
-          status: ['PAID'],
-          dateBasis: f.dateBasis === 'expenseDate' ? 'paidAt' : f.dateBasis,
-        }),
-        { payment: { isNot: null } },
-      ],
+      expense: buildWhere({
+        ...f,
+        status: ['PARTIALLY_PAID', 'PAID'],
+        bankAccountId: undefined,
+        // Otherwise dated by each payment's own date (below).
+        ...(byApproval ? {} : { from: undefined, to: undefined }),
+      }),
+      ...(!byApproval && (f.from || f.to)
+        ? {
+            paidAt: {
+              ...(f.from ? { gte: colomboStart(f.from) } : {}),
+              ...(f.to ? { lte: colomboEnd(f.to) } : {}),
+            },
+          }
+        : {}),
+      // The paying account, or the office account a top-up went to.
+      ...(f.bankAccountId
+        ? {
+            OR: [
+              { bankAccountId: f.bankAccountId },
+              { expense: { requestType: 'TOP_UP' as const, bankAccountId: f.bankAccountId } },
+            ],
+          }
+        : {}),
     },
-    include: listInclude,
-    orderBy: { paidAt: 'desc' },
+    include: { expense: { include: listInclude } },
+    orderBy: [{ paidAt: 'desc' }, { createdAt: 'desc' }],
   });
-  const names = await submitterNames(rows.map((r) => r.submittedById));
-  return rows.map((r) => ({
+  const names = await submitterNames(rows.map((p) => p.expense.submittedById));
+  return rows.map(({ expense: r, ...p }) => ({
     id: r.id,
+    paymentId: p.id,
     referenceNo: r.referenceNo,
-    paidAt: r.payment?.paidAt ?? r.paidAt,
-    bankName: r.payment?.bankName ?? '',
-    accountRef: r.payment?.accountRef ?? null,
+    paidAt: p.paidAt,
+    bankName: p.bankName,
+    accountRef: p.accountRef,
     requestType: r.requestType,
-    slipOrTxnNo: r.payment?.slipOrTxnNo ?? '',
-    amount: r.amount.toFixed(2),
+    slipOrTxnNo: p.slipOrTxnNo,
+    /** The part of the request this payment covers */
+    amount: p.requestAmount.toFixed(2),
     currency: r.currency,
-    amountLkr: r.amountLkr.toFixed(2),
+    amountLkr: p.amountLkr.toFixed(2),
+    partPayment: isPartPayment(p, r),
     /** What left the paying account, in its currency */
-    paidAmount: (r.payment?.amount ?? r.amount).toFixed(2),
-    paidCurrency: r.payment?.currency ?? r.currency,
-    exchangeRate: (r.payment?.exchangeRate ?? r.exchangeRate)?.toFixed(4) ?? null,
+    paidAmount: p.amount.toFixed(2),
+    paidCurrency: p.currency,
+    exchangeRate: (p.exchangeRate ?? r.exchangeRate)?.toFixed(4) ?? null,
     payeeName: r.payeeName,
     submittedBy: names.get(r.submittedById) ?? 'Unknown',
     ...lineLabels(r.lines, r),
@@ -390,7 +418,8 @@ export async function paidRegister(f: ReportFilters) {
 }
 
 /**
- * VAT bills: paid expenses the payer marked as VAT bills, with their VAT (18% of the bill) and LKR totals.
+ * VAT bills: fully paid expenses the payer marked as VAT bills, with their VAT (18% of the bill) and LKR totals.
+ * An expense paid in parts is one bill, listed once its last part is paid.
  * Dated by the payment date unless the expense or approval date is asked for.
  */
 export async function vatBills(f: ReportFilters) {
@@ -398,33 +427,35 @@ export async function vatBills(f: ReportFilters) {
     where: {
       AND: [
         buildWhere({ ...f, requestType: 'EXPENSE', status: ['PAID'] }),
-        { payment: { is: { isVat: true } } },
+        { payments: { some: { isVat: true } } },
       ],
     },
-    include: listInclude,
+    include: { ...listInclude, payments: { orderBy: { paidAt: 'asc' } } },
     orderBy: { paidAt: 'desc' },
   });
   const names = await submitterNames(rows.map((r) => r.submittedById));
   let bills = ZERO;
   let vat = ZERO;
   const lines = rows.map((r) => {
-    const vatLkr = r.payment?.vatAmountLkr ?? ZERO;
+    const vatPayment = r.payments.find((p) => p.isVat);
+    const vatLkr = vatPayment?.vatAmountLkr ?? ZERO;
+    const joined = (values: string[]) => [...new Set(values.filter(Boolean))].join(', ');
     bills = bills.plus(r.amountLkr);
     vat = vat.plus(vatLkr);
     return {
       id: r.id,
       referenceNo: r.referenceNo,
-      paidAt: r.payment?.paidAt ?? r.paidAt,
+      paidAt: r.paidAt,
       expenseDate: r.expenseDate.toISOString().slice(0, 10),
       payeeName: r.payeeName,
       description: r.description,
       submittedBy: names.get(r.submittedById) ?? 'Unknown',
-      paidFrom: r.payment?.bankName ? `${r.payment.bankName} ${r.payment.accountRef ?? ''}`.trim() : '',
-      slipOrTxnNo: r.payment?.slipOrTxnNo ?? '',
+      paidFrom: joined(r.payments.map((p) => `${p.bankName} ${p.accountRef ?? ''}`.trim())),
+      slipOrTxnNo: joined(r.payments.map((p) => p.slipOrTxnNo)),
       amount: r.amount.toFixed(2),
       currency: r.currency,
       amountLkr: r.amountLkr.toFixed(2),
-      vatAmount: money(r.payment?.vatAmount),
+      vatAmount: money(vatPayment?.vatAmount),
       vatAmountLkr: money(vatLkr),
       ...lineLabels(r.lines, r),
     };
@@ -509,7 +540,7 @@ type MovementKind =
  *
  * Money moves on the account where it actually moved:
  * - a top-up is money out of the company account it was paid from and money in to the office account;
- * - an expense is money out of the office account it was paid from, or the company account Finance paid it from;
+ * - an expense is money out of each account it was paid from, payment by payment (it may be paid in parts);
  * - an adjustment is money in (interest, credits) or out (bank charges) of the adjusted account;
  * - a transfer is money out of the sending account (amount) and money in to the receiving one (toAmount);
  * - project income is money in to the account that received it.
@@ -539,11 +570,12 @@ export async function accountBalances(f: ReportFilters) {
   const expenses = ids.length
     ? await prisma.expense.findMany({
         where: {
-          status: 'PAID',
           OR: [
-            { bankAccountId: { in: ids } },
-            { fromAccountId: { in: ids } },
-            { AND: [PAID_FROM_PAYMENT_ACCOUNT, { payment: { is: { bankAccountId: { in: ids } } } }] },
+            {
+              ...POSTED_ON_OWN_ACCOUNT,
+              OR: [{ bankAccountId: { in: ids } }, { fromAccountId: { in: ids } }],
+            },
+            { payments: { some: { bankAccountId: { in: ids } } } },
           ],
         },
         include: {
@@ -552,7 +584,16 @@ export async function accountBalances(f: ReportFilters) {
           lines: lineLabelInclude,
           bankAccount: { select: { id: true, name: true, accountNumber: true } },
           fromAccount: { select: { id: true, name: true, accountNumber: true } },
-          payment: { select: { bankAccountId: true, paidAt: true, slipOrTxnNo: true, amount: true } },
+          payments: {
+            select: {
+              bankAccountId: true,
+              paidAt: true,
+              slipOrTxnNo: true,
+              amount: true,
+              requestAmount: true,
+            },
+            orderBy: { createdAt: 'asc' },
+          },
         },
       })
     : [];
@@ -586,15 +627,28 @@ export async function accountBalances(f: ReportFilters) {
   for (const e of expenses) {
     // Each leg is in the currency of its account: the request's own account uses the LKR value
     // (or the USD amount of an adjustment on a USD account); the paying account uses the payment amount.
-    const legs: { accountId: string; kind: MovementKind; day: string; amount: Prisma.Decimal }[] = [];
-    const paidDay = colomboDay(e.payment?.paidAt ?? e.paidAt ?? e.expenseDate);
+    const legs: {
+      accountId: string;
+      kind: MovementKind;
+      day: string;
+      amount: Prisma.Decimal;
+      slip: string | null;
+      part?: boolean;
+    }[] = [];
+    const lastSlip = e.payments.at(-1)?.slipOrTxnNo ?? null;
     if (e.requestType === 'TRANSFER') {
       const day = e.expenseDate.toISOString().slice(0, 10);
       if (e.fromAccountId && byId.has(e.fromAccountId))
-        legs.push({ accountId: e.fromAccountId, kind: 'TRANSFER_OUT', day, amount: e.amount });
+        legs.push({ accountId: e.fromAccountId, kind: 'TRANSFER_OUT', day, amount: e.amount, slip: null });
       if (e.bankAccountId && byId.has(e.bankAccountId))
-        legs.push({ accountId: e.bankAccountId, kind: 'TRANSFER_IN', day, amount: e.toAmount ?? e.amount });
-    } else if (e.bankAccountId && byId.has(e.bankAccountId)) {
+        legs.push({
+          accountId: e.bankAccountId,
+          kind: 'TRANSFER_IN',
+          day,
+          amount: e.toAmount ?? e.amount,
+          slip: null,
+        });
+    } else if (e.requestType !== 'EXPENSE' && e.bankAccountId && byId.has(e.bankAccountId)) {
       const amount = byId.get(e.bankAccountId)!.currency === BASE_CURRENCY ? e.amountLkr : e.amount;
       if (e.requestType === 'ADJUSTMENT' || e.requestType === 'INCOME') {
         legs.push({
@@ -603,28 +657,27 @@ export async function accountBalances(f: ReportFilters) {
             e.requestType === 'INCOME' ? 'INCOME' : e.adjustmentDirection === 'CREDIT' ? 'CREDIT' : 'CHARGE',
           day: e.expenseDate.toISOString().slice(0, 10),
           amount,
+          slip: null,
         });
       } else {
         legs.push({
           accountId: e.bankAccountId,
-          kind: e.requestType === 'TOP_UP' ? 'TOP_UP_IN' : 'EXPENSE',
-          day: paidDay,
+          kind: 'TOP_UP_IN',
+          day: colomboDay(e.payments.at(-1)?.paidAt ?? e.paidAt ?? e.expenseDate),
           amount,
+          slip: lastSlip,
         });
       }
     }
-    const from = e.payment?.bankAccountId;
-    const paidFromPaymentAccount =
-      e.requestType !== 'ADJUSTMENT' &&
-      e.requestType !== 'TRANSFER' &&
-      e.requestType !== 'INCOME' &&
-      !(e.requestType === 'EXPENSE' && e.paymentSource === 'USER_ACCOUNT');
-    if (from && from !== e.bankAccountId && paidFromPaymentAccount && byId.has(from)) {
+    for (const p of e.payments) {
+      if (!p.bankAccountId || !byId.has(p.bankAccountId)) continue;
       legs.push({
-        accountId: from,
+        accountId: p.bankAccountId,
         kind: e.requestType === 'TOP_UP' ? 'TOP_UP_OUT' : 'EXPENSE',
-        day: paidDay,
-        amount: e.payment?.amount ?? e.amount,
+        day: colomboDay(p.paidAt),
+        amount: p.amount,
+        slip: p.slipOrTxnNo,
+        part: isPartPayment(p, e),
       });
     }
 
@@ -659,11 +712,11 @@ export async function accountBalances(f: ReportFilters) {
               : leg.kind === 'TRANSFER_IN' && e.fromAccount
                 ? `Transfer from ${label(e.fromAccount)} · ${e.description}`
                 : leg.kind === 'EXPENSE' || leg.kind === 'INCOME'
-                  ? `${e.payeeName} · ${e.description}`
+                  ? `${e.payeeName} · ${e.description}${leg.part ? ' (part payment)' : ''}`
                   : e.description,
         ...lineLabels(e.lines, e),
         submittedBy: names.get(e.submittedById) ?? 'Unknown',
-        slipOrTxnNo: e.payment?.slipOrTxnNo ?? null,
+        slipOrTxnNo: leg.slip,
         amount: leg.amount.toFixed(2),
       });
     }
@@ -842,6 +895,44 @@ async function sumCount(where: Prisma.ExpenseWhereInput) {
   return { count: r._count._all, total: money(r._sum.amountLkr) };
 }
 
+/** Spend paid since a date: each expense payment (parts included) plus posted bank charges. */
+async function paidSince(since: Date) {
+  const [payments, charges] = await Promise.all([
+    prisma.payment.aggregate({
+      where: { paidAt: { gte: since }, expense: { requestType: 'EXPENSE' } },
+      _count: { _all: true },
+      _sum: { amountLkr: true },
+    }),
+    prisma.expense.aggregate({
+      where: {
+        requestType: 'ADJUSTMENT',
+        adjustmentDirection: 'DEBIT',
+        status: 'PAID',
+        paidAt: { gte: since },
+      },
+      _count: { _all: true },
+      _sum: { amountLkr: true },
+    }),
+  ]);
+  return {
+    count: payments._count._all + charges._count._all,
+    total: money((payments._sum.amountLkr ?? ZERO).plus(charges._sum.amountLkr ?? ZERO)),
+  };
+}
+
+/** Approved expenses and top-ups not fully paid, with what is still to pay (LKR). */
+async function stillToPay() {
+  const r = await prisma.expense.aggregate({
+    where: { status: { in: UNPAID_STATUSES }, requestType: { in: ['EXPENSE', 'TOP_UP'] } },
+    _count: { _all: true },
+    _sum: { amountLkr: true, paidAmountLkr: true },
+  });
+  return {
+    count: r._count._all,
+    total: money((r._sum.amountLkr ?? ZERO).minus(r._sum.paidAmountLkr ?? ZERO)),
+  };
+}
+
 export async function directorDashboard(auth: AuthContext) {
   const monthStart = colomboMonthStart(0);
   const yearAgo = colomboMonthStart(-11);
@@ -849,10 +940,10 @@ export async function directorDashboard(auth: AuthContext) {
     pendingForApprover(auth),
     sumCount({ status: 'PENDING_APPROVAL' }),
     sumCount({
-      AND: [SPEND_WHERE, { approvedAt: { gte: monthStart }, status: { in: ['APPROVED', 'PAID'] } }],
+      AND: [SPEND_WHERE, { approvedAt: { gte: monthStart }, status: { in: SPEND_STATUSES } }],
     }),
-    sumCount({ AND: [SPEND_WHERE, { paidAt: { gte: monthStart }, status: 'PAID' }] }),
-    sumCount({ status: 'APPROVED', requestType: { notIn: ['ADJUSTMENT', 'TRANSFER', 'INCOME'] } }),
+    paidSince(monthStart),
+    stillToPay(),
   ]);
 
   const trendRows = await prisma.$queryRaw<
@@ -860,9 +951,9 @@ export async function directorDashboard(auth: AuthContext) {
   >(Prisma.sql`
     SELECT to_char(date_trunc('month', ("approvedAt" AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Colombo'), 'YYYY-MM') AS month,
            SUM("amountLkr") AS approved,
-           SUM(CASE WHEN "status" = 'PAID' THEN "amountLkr" ELSE 0 END) AS paid
+           SUM(CASE WHEN "status" = 'PAID' THEN "amountLkr" ELSE "paidAmountLkr" END) AS paid
     FROM "Expense"
-    WHERE "approvedAt" >= ${yearAgo} AND "status" IN ('APPROVED', 'PAID')
+    WHERE "approvedAt" >= ${yearAgo} AND "status" IN ('APPROVED', 'PARTIALLY_PAID', 'PAID')
       AND ("requestType" = 'EXPENSE' OR ("requestType" = 'ADJUSTMENT' AND "adjustmentDirection" = 'DEBIT'))
     GROUP BY 1 ORDER BY 1`);
   const trendMap = new Map(trendRows.map((r) => [r.month, r]));
