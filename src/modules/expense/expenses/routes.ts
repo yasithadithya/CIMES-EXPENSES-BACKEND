@@ -254,7 +254,7 @@ m.route({
      * "Bank charges" entry on the paying account (no separate approval).
      */
     bankCharge: moneyInput.nullable().optional(),
-    /** Expenses only: the bill is a VAT bill (VAT = 18% of the whole bill, kept once for the VAT bills report). */
+    /** Expenses only: the bill is a VAT bill (VAT = whole bill × 18/118, as bills include VAT; kept once for the VAT bills report). */
     isVat: z.boolean().optional(),
   }),
   response: expenseDetailSchema,

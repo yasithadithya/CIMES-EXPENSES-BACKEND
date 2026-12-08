@@ -66,7 +66,7 @@ export interface PaymentInput {
    * money-out entry on the paying account, together with the payment.
    */
   bankCharge?: string | null;
-  /** Expenses only: the bill is a VAT bill. Its VAT (18% of the whole bill) is stored once, with this payment. */
+  /** Expenses only: the bill is a VAT bill. Its VAT (the 18% VAT inside the whole bill: bill × 18/118) is stored once, with this payment. */
   isVat?: boolean;
 }
 

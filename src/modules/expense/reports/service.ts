@@ -418,7 +418,7 @@ export async function paidRegister(f: ReportFilters) {
 }
 
 /**
- * VAT bills: fully paid expenses the payer marked as VAT bills, with their VAT (18% of the bill) and LKR totals.
+ * VAT bills: fully paid expenses the payer marked as VAT bills, with their VAT (bill × 18/118) and LKR totals.
  * An expense paid in parts is one bill, listed once its last part is paid.
  * Dated by the payment date unless the expense or approval date is asked for.
  */

@@ -221,14 +221,14 @@ describe('split payments', () => {
   it('VAT is on the whole bill, once, and reported when the bill is fully paid', async () => {
     const e = await approved('11800');
     const part = await pay(e.id, f.mainA.id, '1800', { isVat: true, slipOrTxnNo: 'A' });
-    expect(part.payments[0]).toMatchObject({ isVat: true, vatAmount: '2124.00', vatAmountLkr: '2124.00' });
+    expect(part.payments[0]).toMatchObject({ isVat: true, vatAmount: '1800.00', vatAmountLkr: '1800.00' });
     expect((await vatBills({ dateBasis: 'paidAt' })).rows).toEqual([]);
     await expect(pay(e.id, f.mainB.id, '10000', { isVat: true })).rejects.toMatchObject({
       code: 'VALIDATION_ERROR',
     });
     await pay(e.id, f.mainB.id, '10000', { slipOrTxnNo: 'B' });
     const report = await vatBills({ dateBasis: 'paidAt' });
-    expect(report.totals).toEqual({ count: 1, bills: '11800.00', vat: '2124.00', net: '9676.00' });
+    expect(report.totals).toEqual({ count: 1, bills: '11800.00', vat: '1800.00', net: '10000.00' });
     expect(report.rows[0]).toMatchObject({ slipOrTxnNo: 'A, B', paidFrom: 'COM MAIN-A, COM MAIN-B' });
   });
 
@@ -245,7 +245,8 @@ describe('split payments', () => {
     const paid = await pay(e.id, f.mainA.id, '40', { exchangeRate: '320' });
     expect(paid).toMatchObject({ status: 'PAID', amountLkr: '31400.00', exchangeRate: '314.0000' });
     expect(paid.lines.map((l) => l.amountLkr)).toEqual(['31400.00']);
-    expect(paid.payments[0]).toMatchObject({ vatAmount: '18.00', vatAmountLkr: '5652.00' });
+    // 100 × 18/118 = 15.25; LKR 31,400 × 18/118 = 4,789.83.
+    expect(paid.payments[0]).toMatchObject({ vatAmount: '15.25', vatAmountLkr: '4789.83' });
     expect((await totals(f.dollars.id)).balance).toBe('940.00');
     expect((await totals(f.mainA.id)).balance).toBe('2987200.00');
   });

@@ -298,7 +298,7 @@ report(
 
 report(
   '/vat',
-  'VAT bills: paid expenses marked as VAT bills, with their VAT (18% of the bill) and LKR totals',
+  'VAT bills: paid expenses marked as VAT bills, with their VAT (bill × 18/118) and LKR totals',
   z.object({
     totals: z.object({ count: z.number(), bills: z.string(), vat: z.string(), net: z.string() }),
     rows: z.array(
