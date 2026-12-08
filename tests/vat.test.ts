@@ -52,7 +52,7 @@ async function approvedExpense(amount: string) {
 }
 
 describe('VAT bills', () => {
-  it('keeps 18% of the bill as VAT with the payment, without changing balances or spend', async () => {
+  it('keeps the VAT inside the bill (118 = 100 + 18) with the payment, without changing balances or spend', async () => {
     const fin = await authFor(f.fin.id);
     const e = await approvedExpense('11800');
     await recordPayment(fin, e.id, {
@@ -64,15 +64,15 @@ describe('VAT bills', () => {
       isVat: true,
     });
     const paid = await expenses.getDetail(fin, e.id);
-    expect(paid.payment).toMatchObject({ isVat: true, vatAmount: '2124.00', vatAmountLkr: '2124.00' });
+    expect(paid.payment).toMatchObject({ isVat: true, vatAmount: '1800.00', vatAmountLkr: '1800.00' });
     // VAT is part of the bill: no extra money out, spend is the bill.
     expect((await balance(f.company.id)).balance).toBe('88200.00');
     expect((await byCategory({ dateBasis: 'approvedAt' })).map((c) => c.total)).toEqual(['11800.00']);
 
     const report = await vatBills({ dateBasis: 'paidAt' });
-    expect(report.totals).toEqual({ count: 1, bills: '11800.00', vat: '2124.00', net: '9676.00' });
+    expect(report.totals).toEqual({ count: 1, bills: '11800.00', vat: '1800.00', net: '10000.00' });
     expect(report.rows).toMatchObject([
-      { id: e.id, amount: '11800.00', vatAmount: '2124.00', vatAmountLkr: '2124.00', slipOrTxnNo: 'VAT1' },
+      { id: e.id, amount: '11800.00', vatAmount: '1800.00', vatAmountLkr: '1800.00', slipOrTxnNo: 'VAT1' },
     ]);
   });
 
@@ -118,13 +118,14 @@ describe('VAT bills', () => {
       exchangeRate: '300',
       isVat: true,
     });
+    // 100 × 18/118 = 15.25; LKR 30,000 × 18/118 = 4,576.27.
     expect((await expenses.getDetail(fin, e.id)).payment).toMatchObject({
-      vatAmount: '18.00',
-      vatAmountLkr: '5400.00',
+      vatAmount: '15.25',
+      vatAmountLkr: '4576.27',
     });
     expect((await vatBills({ dateBasis: 'paidAt' })).totals).toMatchObject({
       bills: '30000.00',
-      vat: '5400.00',
+      vat: '4576.27',
     });
   });
 });
