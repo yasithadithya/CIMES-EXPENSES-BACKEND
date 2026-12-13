@@ -1,6 +1,18 @@
 import type { Response } from 'express';
 import { z, type ZodTypeAny } from 'zod';
-import { createModuleRouter, dateOnly, ok, sendCsv, toCsv } from '../../../core/http';
+import {
+  buildWorkbook,
+  createModuleRouter,
+  dateOnly,
+  ok,
+  sendCsv,
+  sendXlsx,
+  sheetToCsv,
+  toCsv,
+  type SheetColumn,
+  type SheetRow,
+  type SheetSpec,
+} from '../../../core/http';
 import { expenseStatus, expenseSummarySchema } from '../expenses/schemas';
 import * as r from './service';
 
@@ -27,47 +39,210 @@ const filters = z.object({
   direction: z.enum(['DEBIT', 'CREDIT']).optional(),
   /** Bank reports: office (USER) or company (COMPANY) accounts only */
   accountType: z.enum(['USER', 'COMPANY']).optional(),
-  format: z.enum(['json', 'csv']).default('json'),
+  /** xlsx: Excel workbook (summary plus each expense); csv: the same sheets as one CSV */
+  format: z.enum(['json', 'xlsx', 'csv']).default('json'),
 });
 
 type Filters = z.output<typeof filters>;
 
+const colomboDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' });
+const colomboDateTime = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Colombo',
+  dateStyle: 'medium',
+  timeStyle: 'short',
+});
+const shortDate = (iso: string) =>
+  new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(`${iso}T00:00:00Z`));
+
 function stamp(): string {
-  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(new Date());
+  return colomboDate.format(new Date());
 }
 
-/** Registers a report endpoint returning JSON, or CSV with `?format=csv`. */
-function report<T>(
-  path: string,
-  summary: string,
-  response: ZodTypeAny,
-  load: (f: Filters) => Promise<T>,
-  csv: (data: T) => { headers: string[]; rows: (string | number | null | undefined)[][] },
-) {
+const BASIS = { expenseDate: 'expense date', approvedAt: 'approval date', paidAt: 'payment date' } as const;
+
+/** Heading lines of an export: the period, the filters in words and when it was made. */
+async function headingNotes(f: Filters, datedBy: string | null | undefined): Promise<string[]> {
+  const notes: string[] = [];
+  if (f.from || f.to) {
+    const range = `${f.from ? shortDate(f.from) : 'Start'} to ${f.to ? shortDate(f.to) : 'today'}`;
+    notes.push(`Period: ${range}${datedBy ? `, by ${datedBy}` : ''}`);
+  }
+  notes.push(...(await r.describeFilters(f)));
+  notes.push(`Generated ${colomboDateTime.format(new Date())} (Asia/Colombo)`);
+  return notes;
+}
+
+interface ReportOptions<T> {
+  /** Title at the top of every sheet. */
+  title: string;
+  /** What the period applies to; omitted: the date basis chosen. Null: the report has no period. */
+  datedBy?: (f: Filters) => string | null;
+  load: (f: Filters) => Promise<T>;
+  sheets: (data: T) => SheetSpec[];
+}
+
+/** Registers a report endpoint returning JSON, an Excel workbook with `?format=xlsx`, or CSV with `?format=csv`. */
+function report<T>(path: string, summary: string, response: ZodTypeAny, o: ReportOptions<T>) {
   m.route({
     method: 'get',
     path,
-    summary: `${summary} (JSON, or CSV with ?format=csv)`,
+    summary: `${summary} (JSON, Excel with ?format=xlsx, or CSV with ?format=csv)`,
     access: { all: ['expense.reports.view'] },
     query: filters,
     response,
     handler: async ({ res, query }) => {
-      const data = await load(query);
-      if (query.format === 'csv') {
-        const { headers, rows } = csv(data);
-        sendCsv(res as Response, `cimes-${path.slice(1)}-${stamp()}.csv`, toCsv(headers, rows));
+      const data = await o.load(query);
+      if (query.format === 'json') {
+        ok(res, data);
         return;
       }
-      ok(res, data);
+      const sheets = o.sheets(data);
+      const name = `cimes-${path.slice(1)}-${stamp()}`;
+      if (query.format === 'csv') {
+        // One CSV: the sheets one after the other, each under its name.
+        const parts = sheets.map((s) => {
+          const { headers, rows } = sheetToCsv(s);
+          return sheets.length > 1 ? toCsv([s.name], [[], headers, ...rows]) : toCsv(headers, rows);
+        });
+        sendCsv(res as Response, `${name}.csv`, parts.join('\r\n\r\n'));
+        return;
+      }
+      const datedBy = o.datedBy ? o.datedBy(query) : BASIS[query.dateBasis];
+      const body = await buildWorkbook({ title: o.title, notes: await headingNotes(query, datedBy), sheets });
+      sendXlsx(res as Response, `${name}.xlsx`, body);
     },
   });
 }
 
-const iso = (d: Date | null | undefined) => (d ? d.toISOString() : '');
+// ───────────── Shared pieces ─────────────
+
+const STATUS_LABEL: Record<z.infer<typeof expenseStatus>, string> = {
+  DRAFT: 'Draft',
+  PENDING_APPROVAL: 'Pending approval',
+  RETURNED: 'Returned',
+  APPROVED: 'Approved',
+  PARTIALLY_PAID: 'Partially paid',
+  PAID: 'Paid',
+  REJECTED: 'Rejected',
+  CANCELLED: 'Cancelled',
+};
+const TYPE_LABEL: Record<string, string> = {
+  EXPENSE: 'Expense',
+  ADJUSTMENT: 'Bank charge',
+  TOP_UP: 'Top-up',
+  TRANSFER: 'Transfer',
+  INCOME: 'Income',
+};
+const SOURCE_LABEL = { USER_ACCOUNT: 'Office account', MAIN_ACCOUNT: 'Company account' } as const;
+
+const num = (v: string | number | null | undefined) => (v === null || v === undefined || v === '' ? 0 : Number(v));
+const sumOf = <X>(rows: X[], pick: (x: X) => string | number | null | undefined) =>
+  Math.round(rows.reduce((a, x) => a + num(pick(x)), 0) * 100) / 100;
+
+/** A total row: label in the first column, values placed at the given column indexes. */
+function totalRow(width: number, label: string, values: Record<number, string | number>, role: SheetRow['role'] = 'total'): SheetRow {
+  const cells: SheetRow['cells'] = Array.from({ length: width }, () => null);
+  cells[0] = label;
+  for (const [i, v] of Object.entries(values)) cells[Number(i)] = v;
+  return { cells, role };
+}
+
+const spendItem = z.object({
+  id: z.string(),
+  referenceNo: z.string().nullable(),
+  expenseDate: z.string(),
+  approvedAt: z.string().datetime().nullable(),
+  paidAt: z.string().datetime().nullable(),
+  payeeName: z.string(),
+  description: z.string(),
+  submittedBy: z.string(),
+  project: z.string().nullable(),
+  category: z.string(),
+  requestType: z.string(),
+  status: expenseStatus,
+  currency: z.string(),
+  amount: z.string(),
+  amountLkr: z.string(),
+  /** Only a part of a request split over several projects or categories */
+  split: z.boolean(),
+});
+
+const ITEM_COLUMNS: SheetColumn[] = [
+  { header: 'Reference no.', width: 16 },
+  { header: 'Expense date', type: 'date' },
+  { header: 'Approved on', type: 'date' },
+  { header: 'Paid on', type: 'date' },
+  { header: 'Type', width: 12 },
+  { header: 'Payee', width: 24 },
+  { header: 'Description', width: 36 },
+  { header: 'Project', width: 12 },
+  { header: 'Category', width: 20 },
+  { header: 'Raised by', width: 20 },
+  { header: 'Status', width: 15 },
+  { header: 'Split', width: 7 },
+  { header: 'Currency', width: 9 },
+  { header: 'Amount', type: 'money' },
+  { header: 'Amount (LKR)', type: 'money' },
+];
+const LKR_COL = ITEM_COLUMNS.length - 1;
+
+function itemCells(x: r.SpendItem): SheetRow['cells'] {
+  return [
+    x.referenceNo ?? '(no reference yet)',
+    x.expenseDate,
+    x.approvedAt,
+    x.paidAt,
+    TYPE_LABEL[x.requestType] ?? x.requestType,
+    x.payeeName,
+    x.description,
+    x.project,
+    x.category,
+    x.submittedBy,
+    STATUS_LABEL[x.status],
+    x.split ? 'Part' : '',
+    x.currency,
+    x.amount,
+    x.amountLkr,
+  ];
+}
+
+interface Group {
+  heading: string;
+  count: number;
+  total: string;
+  items: r.SpendItem[];
+}
+
+/**
+ * The breakdown sheet: each group (category, project, person or status) as a heading, every expense under it,
+ * and its subtotal, then the grand total. Subtotals are the report's own totals, so they match the summary.
+ */
+function breakdownSheet(groups: Group[], noun: string): SheetSpec {
+  const width = ITEM_COLUMNS.length;
+  const rows: SheetRow[] = [];
+  for (const g of groups) {
+    rows.push(totalRow(width, `${g.heading}  ·  ${g.count} ${g.count === 1 ? 'request' : 'requests'}`, {}, 'group'));
+    rows.push(...g.items.map((x) => ({ cells: itemCells(x) })));
+    rows.push(totalRow(width, `Total ${g.heading}`, { [LKR_COL]: g.total }, 'subtotal'));
+  }
+  rows.push(
+    totalRow(width, `Grand total (${groups.length} ${noun})`, { [LKR_COL]: sumOf(groups, (g) => g.total) }),
+  );
+  return {
+    name: 'Breakdown',
+    notes: [
+      'Every expense under its total. "Part" in the Split column: only this part of a request split over several projects or categories is counted here.',
+    ],
+    columns: ITEM_COLUMNS,
+    rows,
+  };
+}
+
+// ───────────── Spend summaries, with each expense ─────────────
 
 report(
   '/by-user',
-  'Spend by submitter',
+  'Spend by submitter, with each expense',
   z.array(
     z.object({
       userId: z.string(),
@@ -75,18 +250,37 @@ report(
       username: z.string(),
       count: z.number(),
       total: z.string(),
+      items: z.array(spendItem),
     }),
   ),
-  r.byUser,
-  (d) => ({
-    headers: ['Submitter', 'Username', 'Count', 'Total (LKR)'],
-    rows: d.map((x) => [x.fullName, x.username, x.count, x.total]),
-  }),
+  {
+    title: 'Spend by person',
+    load: (f) => r.byUser(f, { items: true }),
+    sheets: (d) => [
+      {
+        name: 'Summary',
+        columns: [
+          { header: 'Raised by', width: 26 },
+          { header: 'Username', width: 18 },
+          { header: 'Requests', type: 'int', width: 10 },
+          { header: 'Total (LKR)', type: 'money', width: 18 },
+        ],
+        rows: [
+          ...d.map((x) => ({ cells: [x.fullName, x.username, x.count, x.total] })),
+          totalRow(4, 'Total', { 2: sumOf(d, (x) => x.count), 3: sumOf(d, (x) => x.total) }),
+        ],
+      },
+      breakdownSheet(
+        d.map((x) => ({ heading: x.fullName, count: x.count, total: x.total, items: x.items ?? [] })),
+        'people',
+      ),
+    ],
+  },
 );
 
 report(
   '/by-project',
-  'Spend by project',
+  'Spend by project, with each expense',
   z.array(
     z.object({
       projectId: z.string().nullable(),
@@ -95,13 +289,33 @@ report(
       client: z.string().nullable(),
       count: z.number(),
       total: z.string(),
+      items: z.array(spendItem),
     }),
   ),
-  r.byProject,
-  (d) => ({
-    headers: ['Project code', 'Project', 'Client', 'Count', 'Total (LKR)'],
-    rows: d.map((x) => [x.code, x.name, x.client, x.count, x.total]),
-  }),
+  {
+    title: 'Spend by project',
+    load: (f) => r.byProject(f, { items: true }),
+    sheets: (d) => [
+      {
+        name: 'Summary',
+        columns: [
+          { header: 'Project code', width: 14 },
+          { header: 'Project', width: 30 },
+          { header: 'Client', width: 24 },
+          { header: 'Requests', type: 'int', width: 10 },
+          { header: 'Total (LKR)', type: 'money', width: 18 },
+        ],
+        rows: [
+          ...d.map((x) => ({ cells: [x.code, x.name, x.client, x.count, x.total] })),
+          totalRow(5, 'Total', { 3: sumOf(d, (x) => x.count), 4: sumOf(d, (x) => x.total) }),
+        ],
+      },
+      breakdownSheet(
+        d.map((x) => ({ heading: `${x.code} ${x.name}`, count: x.count, total: x.total, items: x.items ?? [] })),
+        'projects',
+      ),
+    ],
+  },
 );
 
 const catLine = z.object({
@@ -113,25 +327,67 @@ const catLine = z.object({
 });
 report(
   '/by-category',
-  'Spend by category (sub-categories rolled up)',
-  z.array(catLine.extend({ children: z.array(catLine) })),
-  r.byCategory,
-  (d) => ({
-    headers: ['Category', 'Sub-category', 'Code', 'Count', 'Total (LKR)'],
-    rows: d.flatMap((c) => [
-      [c.name, '', c.code, c.count, c.total],
-      ...c.children.map((ch) => [c.name, ch.name, ch.code, ch.count, ch.total]),
-    ]),
-  }),
+  'Spend by category (sub-categories rolled up), with each expense',
+  z.array(catLine.extend({ children: z.array(catLine), items: z.array(spendItem) })),
+  {
+    title: 'Spend by category',
+    load: (f) => r.byCategory(f, { items: true }),
+    sheets: (d) => [
+      {
+        name: 'Summary',
+        notes: ['Sub-categories are listed under their category and included in its total.'],
+        columns: [
+          { header: 'Category', width: 26 },
+          { header: 'Sub-category', width: 26 },
+          { header: 'Code', width: 10 },
+          { header: 'Requests', type: 'int', width: 10 },
+          { header: 'Total (LKR)', type: 'money', width: 18 },
+        ],
+        rows: [
+          ...d.flatMap((c) => [
+            { cells: [c.name, '', c.code, c.count, c.total], role: c.children.length ? ('group' as const) : undefined },
+            ...c.children.map((ch) => ({ cells: [c.name, ch.name, ch.code, ch.count, ch.total] })),
+          ]),
+          totalRow(5, 'Total', { 3: sumOf(d, (x) => x.count), 4: sumOf(d, (x) => x.total) }),
+        ],
+      },
+      breakdownSheet(
+        d.map((x) => ({ heading: x.name, count: x.count, total: x.total, items: x.items ?? [] })),
+        'categories',
+      ),
+    ],
+  },
 );
 
 report(
   '/by-status',
-  'Counts and totals by status',
-  z.array(z.object({ status: expenseStatus, count: z.number(), total: z.string() })),
-  r.byStatus,
-  (d) => ({ headers: ['Status', 'Count', 'Total (LKR)'], rows: d.map((x) => [x.status, x.count, x.total]) }),
+  'Counts and totals by status, with each expense',
+  z.array(z.object({ status: expenseStatus, count: z.number(), total: z.string(), items: z.array(spendItem) })),
+  {
+    title: 'Spend by status',
+    load: (f) => r.byStatus(f, { items: true }),
+    sheets: (d) => [
+      {
+        name: 'Summary',
+        columns: [
+          { header: 'Status', width: 20 },
+          { header: 'Requests', type: 'int', width: 10 },
+          { header: 'Total (LKR)', type: 'money', width: 18 },
+        ],
+        rows: [
+          ...d.map((x) => ({ cells: [STATUS_LABEL[x.status], x.count, x.total] })),
+          totalRow(3, 'Total', { 1: sumOf(d, (x) => x.count), 2: sumOf(d, (x) => x.total) }),
+        ],
+      },
+      breakdownSheet(
+        d.map((x) => ({ heading: STATUS_LABEL[x.status], count: x.count, total: x.total, items: x.items ?? [] })),
+        'statuses',
+      ),
+    ],
+  },
 );
+
+// ───────────── Approvals ─────────────
 
 const stat = z.object({
   count: z.number(),
@@ -143,21 +399,33 @@ report(
   '/turnaround',
   'Approval turnaround time (hours)',
   z.object({ overall: stat, byLevel: z.array(stat.extend({ level: z.string() })) }),
-  r.turnaround,
-  (d) => ({
-    headers: ['Scope', 'Count', 'Average (h)', 'Median (h)', 'P90 (h)'],
-    rows: [
-      [
-        'Overall (submit → approved)',
-        d.overall.count,
-        d.overall.avgHours,
-        d.overall.medianHours,
-        d.overall.p90Hours,
-      ],
-      ...d.byLevel.map((l) => [`Level ${l.level}`, l.count, l.avgHours, l.medianHours, l.p90Hours]),
+  {
+    title: 'Time to approve',
+    datedBy: () => 'approval date',
+    load: r.turnaround,
+    sheets: (d) => [
+      {
+        name: 'Time to approve',
+        columns: [
+          { header: 'Scope', width: 32 },
+          { header: 'Requests', type: 'int', width: 10 },
+          { header: 'Average (hours)', type: 'number', width: 16 },
+          { header: 'Median (hours)', type: 'number', width: 16 },
+          { header: 'P90 (hours)', type: 'number', width: 14 },
+        ],
+        rows: [
+          {
+            cells: ['Overall (submit → approved)', d.overall.count, d.overall.avgHours, d.overall.medianHours, d.overall.p90Hours],
+            role: 'group',
+          },
+          ...d.byLevel.map((l) => ({ cells: [`Level ${l.level}`, l.count, l.avgHours, l.medianHours, l.p90Hours] })),
+        ],
+      },
     ],
-  }),
+  },
 );
+
+// ───────────── Payments ─────────────
 
 report(
   '/unpaid',
@@ -185,45 +453,59 @@ report(
       version: z.number(),
     }),
   ),
-  r.unpaid,
-  (d) => ({
-    headers: [
-      'Reference no.',
-      'Approved at',
-      'Age (days)',
-      'Submitted by',
-      'Payee',
-      'Project',
-      'Category',
-      'Type',
-      'Paid from',
-      'Account',
-      'Currency',
-      'Amount',
-      'Amount (LKR)',
-      'Paid so far',
-      'Still to pay',
-      'Still to pay (LKR)',
+  {
+    title: 'Waiting for payment',
+    datedBy: (f) => (f.dateBasis === 'expenseDate' ? 'expense date' : 'approval date'),
+    load: r.unpaid,
+    sheets: (d) => [
+      {
+        name: 'Waiting for payment',
+        columns: [
+          { header: 'Reference no.', width: 16 },
+          { header: 'Approved on', type: 'date' },
+          { header: 'Age (days)', type: 'int', width: 10 },
+          { header: 'Raised by', width: 20 },
+          { header: 'Payee', width: 24 },
+          { header: 'Project', width: 12 },
+          { header: 'Category', width: 20 },
+          { header: 'Type', width: 10 },
+          { header: 'Paid from', width: 16 },
+          { header: 'Account', width: 26 },
+          { header: 'Status', width: 15 },
+          { header: 'Currency', width: 9 },
+          { header: 'Amount', type: 'money' },
+          { header: 'Amount (LKR)', type: 'money' },
+          { header: 'Paid so far', type: 'money' },
+          { header: 'Still to pay', type: 'money' },
+          { header: 'Still to pay (LKR)', type: 'money' },
+        ],
+        rows: [
+          ...d.map((x) => ({
+            cells: [
+              x.referenceNo,
+              x.approvedAt,
+              x.ageDays,
+              x.submittedBy,
+              x.payeeName,
+              x.project,
+              x.category,
+              TYPE_LABEL[x.requestType] ?? x.requestType,
+              SOURCE_LABEL[x.paymentSource as keyof typeof SOURCE_LABEL] ?? x.paymentSource,
+              x.bankAccount,
+              STATUS_LABEL[x.status],
+              x.currency,
+              x.amount,
+              x.amountLkr,
+              x.paidAmount,
+              x.remainingAmount,
+              x.remainingLkr,
+            ],
+          })),
+          totalRow(17, `Total (${d.length} requests)`, { 13: sumOf(d, (x) => x.amountLkr), 16: sumOf(d, (x) => x.remainingLkr) }),
+        ],
+      },
     ],
-    rows: d.map((x) => [
-      x.referenceNo,
-      iso(x.approvedAt),
-      x.ageDays,
-      x.submittedBy,
-      x.payeeName,
-      x.project,
-      x.category,
-      x.requestType,
-      x.paymentSource === 'USER_ACCOUNT' ? 'Office account' : 'Company account',
-      x.bankAccount,
-      x.currency,
-      x.amount,
-      x.amountLkr,
-      x.paidAmount,
-      x.remainingAmount,
-      x.remainingLkr,
-    ]),
-  }),
+  },
 );
 
 report(
@@ -253,47 +535,59 @@ report(
       category: z.string(),
     }),
   ),
-  r.paidRegister,
-  (d) => ({
-    headers: [
-      'Reference no.',
-      'Type',
-      'Paid at',
-      'Bank',
-      'Account',
-      'Slip / Txn no.',
-      'Currency',
-      'Amount',
-      'Amount (LKR)',
-      'Debited',
-      'Debited currency',
-      'Rate (LKR per USD)',
-      'Payee',
-      'Submitted by',
-      'Project',
-      'Category',
-      'Part payment',
+  {
+    title: 'Paid register',
+    datedBy: (f) => (f.dateBasis === 'approvedAt' ? 'approval date' : 'payment date'),
+    load: r.paidRegister,
+    sheets: (d) => [
+      {
+        name: 'Paid register',
+        columns: [
+          { header: 'Reference no.', width: 16 },
+          { header: 'Type', width: 10 },
+          { header: 'Paid at', type: 'datetime' },
+          { header: 'Bank', width: 18 },
+          { header: 'Account', width: 18 },
+          { header: 'Slip / Txn no.', width: 18 },
+          { header: 'Payee', width: 24 },
+          { header: 'Raised by', width: 20 },
+          { header: 'Project', width: 12 },
+          { header: 'Category', width: 20 },
+          { header: 'Part payment', width: 8 },
+          { header: 'Currency', width: 9 },
+          { header: 'Amount', type: 'money' },
+          { header: 'Amount (LKR)', type: 'money' },
+          { header: 'Debited', type: 'money' },
+          { header: 'Debited currency', width: 9 },
+          { header: 'Rate (LKR per USD)', type: 'number', width: 12 },
+        ],
+        rows: [
+          ...d.map((x) => ({
+            cells: [
+              x.referenceNo,
+              TYPE_LABEL[x.requestType] ?? x.requestType,
+              x.paidAt,
+              x.bankName,
+              x.accountRef,
+              x.slipOrTxnNo,
+              x.payeeName,
+              x.submittedBy,
+              x.project,
+              x.category,
+              x.partPayment ? 'Yes' : '',
+              x.currency,
+              x.amount,
+              x.amountLkr,
+              x.paidAmount,
+              x.paidCurrency,
+              x.exchangeRate,
+            ],
+          })),
+          totalRow(17, `Total (${d.length} payments)`, { 13: sumOf(d, (x) => x.amountLkr) }),
+        ],
+      },
     ],
-    rows: d.map((x) => [
-      x.referenceNo,
-      x.requestType,
-      iso(x.paidAt),
-      x.bankName,
-      x.accountRef,
-      x.slipOrTxnNo,
-      x.currency,
-      x.amount,
-      x.amountLkr,
-      x.paidAmount,
-      x.paidCurrency,
-      x.exchangeRate,
-      x.payeeName,
-      x.submittedBy,
-      x.project,
-      x.category,
-      x.partPayment ? 'Yes' : '',
-    ]),
-  }),
+  },
 );
 
 report(
@@ -322,47 +616,59 @@ report(
       }),
     ),
   }),
-  r.vatBills,
-  (d) => ({
-    headers: [
-      'Reference no.',
-      'Paid at',
-      'Bill date',
-      'Payee',
-      'Description',
-      'Project',
-      'Category',
-      'Raised by',
-      'Paid from',
-      'Slip / Txn no.',
-      'Currency',
-      'Bill amount',
-      'VAT (18%)',
-      'Bill amount (LKR)',
-      'VAT (LKR)',
+  {
+    title: 'VAT bills',
+    datedBy: (f) => BASIS[f.dateBasis],
+    load: r.vatBills,
+    sheets: (d) => [
+      {
+        name: 'VAT bills',
+        columns: [
+          { header: 'Reference no.', width: 16 },
+          { header: 'Paid at', type: 'datetime' },
+          { header: 'Bill date', type: 'date' },
+          { header: 'Payee', width: 24 },
+          { header: 'Description', width: 36 },
+          { header: 'Project', width: 12 },
+          { header: 'Category', width: 20 },
+          { header: 'Raised by', width: 20 },
+          { header: 'Paid from', width: 24 },
+          { header: 'Slip / Txn no.', width: 18 },
+          { header: 'Currency', width: 9 },
+          { header: 'Bill amount', type: 'money' },
+          { header: 'VAT (18%)', type: 'money' },
+          { header: 'Bill amount (LKR)', type: 'money' },
+          { header: 'VAT (LKR)', type: 'money' },
+        ],
+        rows: [
+          ...d.rows.map((x) => ({
+            cells: [
+              x.referenceNo,
+              x.paidAt,
+              x.expenseDate,
+              x.payeeName,
+              x.description,
+              x.project,
+              x.category,
+              x.submittedBy,
+              x.paidFrom,
+              x.slipOrTxnNo,
+              x.currency,
+              x.amount,
+              x.vatAmount,
+              x.amountLkr,
+              x.vatAmountLkr,
+            ],
+          })),
+          totalRow(15, `Total (${d.totals.count} bills)`, { 13: d.totals.bills, 14: d.totals.vat }),
+          totalRow(15, 'Bills without VAT', { 13: d.totals.net }, 'subtotal'),
+        ],
+      },
     ],
-    rows: [
-      ...d.rows.map((x) => [
-        x.referenceNo,
-        iso(x.paidAt),
-        x.expenseDate,
-        x.payeeName,
-        x.description,
-        x.project,
-        x.category,
-        x.submittedBy,
-        x.paidFrom,
-        x.slipOrTxnNo,
-        x.currency,
-        x.amount,
-        x.vatAmount,
-        x.amountLkr,
-        x.vatAmountLkr,
-      ]),
-      ['Total', '', '', '', '', '', '', '', '', '', '', '', '', d.totals.bills, d.totals.vat],
-    ],
-  }),
+  },
 );
+
+// ───────────── Bank accounts ─────────────
 
 report(
   '/adjustments',
@@ -386,35 +692,53 @@ report(
       }),
     ),
   }),
-  r.adjustments,
-  (d) => ({
-    headers: [
-      'Reference no.',
-      'Statement date',
-      'Account',
-      'Account type',
-      'Direction',
-      'Category',
-      'Description',
-      'Raised by',
-      'Currency',
-      'Amount',
-      'Amount (LKR)',
+  {
+    title: 'Bank adjustments',
+    datedBy: (f) => (f.dateBasis === 'paidAt' ? 'posting date' : 'bank statement date'),
+    load: r.adjustments,
+    sheets: (d) => [
+      {
+        name: 'Adjustments',
+        columns: [
+          { header: 'Reference no.', width: 16 },
+          { header: 'Statement date', type: 'date' },
+          { header: 'Account', width: 26 },
+          { header: 'Account type', width: 11 },
+          { header: 'Direction', width: 11 },
+          { header: 'Category', width: 20 },
+          { header: 'Description', width: 36 },
+          { header: 'Raised by', width: 20 },
+          { header: 'Currency', width: 9 },
+          { header: 'Amount', type: 'money' },
+          { header: 'Amount (LKR)', type: 'money' },
+        ],
+        rows: [
+          ...d.rows.map((x) => ({
+            cells: [
+              x.referenceNo,
+              x.statementDate,
+              x.account,
+              x.accountType === 'USER' ? 'Office' : 'Company',
+              x.direction === 'DEBIT' ? 'Money out' : 'Money in',
+              x.category,
+              x.description,
+              x.submittedBy,
+              x.currency,
+              x.amount,
+              x.amountLkr,
+            ],
+          })),
+          ...(d.rows.some((x) => x.direction === 'DEBIT')
+            ? [totalRow(11, 'Total money out (bank charges)', { 10: d.totals.debit }, 'subtotal')]
+            : []),
+          ...(d.rows.some((x) => x.direction === 'CREDIT')
+            ? [totalRow(11, 'Total money in (interest, credits)', { 10: d.totals.credit }, 'subtotal')]
+            : []),
+          totalRow(11, `Total (${d.rows.length} adjustments, in less out)`, { 10: d.totals.net }),
+        ],
+      },
     ],
-    rows: d.rows.map((x) => [
-      x.referenceNo,
-      x.statementDate,
-      x.account,
-      x.accountType === 'USER' ? 'Office' : 'Company',
-      x.direction === 'DEBIT' ? 'Money out' : 'Money in',
-      x.category,
-      x.description,
-      x.submittedBy,
-      x.currency,
-      x.amount,
-      x.amountLkr,
-    ]),
-  }),
+  },
 );
 
 const KIND_LABEL = {
@@ -476,81 +800,106 @@ report(
         submittedBy: z.string(),
         slipOrTxnNo: z.string().nullable(),
         amount: z.string(),
+        /** The account's balance after this movement, in its currency */
+        balance: z.string(),
       }),
     ),
   }),
-  r.accountBalances,
-  (d) => ({
-    headers: [
-      'Account',
-      'Account type',
-      'Bank',
-      'Currency',
-      'Opening',
-      'Money in',
-      'Money out',
-      'Closing',
-      '',
-      'Reference no.',
-      'Date',
-      'Account',
-      'Currency',
-      'Movement',
-      'Details',
-      'Category',
-      'Project',
-      'Raised by',
-      'Slip / Txn no.',
-      'In',
-      'Out',
-    ],
-    rows: [
-      ...d.accounts.map((a) => [
-        a.account,
-        a.accountType === 'USER' ? 'Office' : 'Company',
-        a.bankName,
-        a.currency,
-        a.opening,
-        a.moneyIn,
-        a.moneyOut,
-        a.closing,
-      ]),
-      ...d.totalsByCurrency.map((t) => [
-        `Total (${t.currency})`,
-        '',
-        '',
-        t.currency,
-        t.opening,
-        t.moneyIn,
-        t.moneyOut,
-        t.closing,
-      ]),
-      ...d.rows.map((x) => [
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        '',
-        x.referenceNo,
-        x.date,
-        x.account,
-        x.currency,
-        KIND_LABEL[x.kind],
-        x.description,
-        x.category,
-        x.project,
-        x.submittedBy,
-        x.slipOrTxnNo,
-        x.direction === 'IN' ? x.amount : '',
-        x.direction === 'OUT' ? x.amount : '',
-      ]),
-    ],
-  }),
+  {
+    title: 'Account statements',
+    datedBy: () => 'payment date (statement date for adjustments, transfers and income)',
+    load: r.accountBalances,
+    sheets: (d) => {
+      // One bank-statement style sheet per account: debit (money out), credit (money in) and the balance after
+      // each movement, from the balance brought forward to the closing balance.
+      const cols: SheetColumn[] = [
+        { header: 'Date', type: 'date' },
+        { header: 'Reference no.', width: 16 },
+        { header: 'Details', width: 44 },
+        { header: 'Type', width: 16 },
+        { header: 'Category', width: 20 },
+        { header: 'Project', width: 12 },
+        { header: 'Raised by', width: 20 },
+        { header: 'Slip / Txn no.', width: 18 },
+        { header: 'Debit (out)', type: 'money' },
+        { header: 'Credit (in)', type: 'money' },
+        { header: 'Balance', type: 'money', width: 18 },
+      ];
+      const statements: SheetSpec[] = d.accounts.map((a) => {
+        const own = d.rows.filter((x) => x.accountId === a.accountId);
+        return {
+          name: a.account,
+          notes: [
+            `${a.account} · ${a.bankName} · ${a.accountType === 'USER' ? 'Office' : 'Company'} account · amounts in ${a.currency}`,
+          ],
+          columns: cols,
+          rows: [
+            totalRow(11, 'Balance brought forward', { 10: a.opening }, 'subtotal'),
+            ...own.map((x) => ({
+              cells: [
+                x.date,
+                x.referenceNo,
+                x.description,
+                KIND_LABEL[x.kind],
+                x.category,
+                x.project,
+                x.submittedBy,
+                x.slipOrTxnNo,
+                x.direction === 'OUT' ? x.amount : null,
+                x.direction === 'IN' ? x.amount : null,
+                x.balance,
+              ],
+            })),
+            totalRow(11, `Totals and closing balance (${own.length} movements)`, {
+              8: a.moneyOut,
+              9: a.moneyIn,
+              10: a.closing,
+            }),
+          ],
+        };
+      });
+      return [
+        {
+          name: 'Summary',
+          notes: [
+            'Each account is in its own currency; LKR and USD are never added together. Each account has its own statement sheet.',
+          ],
+          columns: [
+            { header: 'Account', width: 30 },
+            { header: 'Account type', width: 11 },
+            { header: 'Bank', width: 20 },
+            { header: 'Currency', width: 9 },
+            { header: 'Balance brought forward', type: 'money', width: 18 },
+            { header: 'Debits (out)', type: 'money' },
+            { header: 'Credits (in)', type: 'money' },
+            { header: 'Closing balance', type: 'money', width: 18 },
+          ],
+          rows: [
+            ...d.accounts.map((a) => ({
+              cells: [
+                a.account,
+                a.accountType === 'USER' ? 'Office' : 'Company',
+                a.bankName,
+                a.currency,
+                a.opening,
+                a.moneyOut,
+                a.moneyIn,
+                a.closing,
+              ],
+            })),
+            ...d.totalsByCurrency.map((t) => ({
+              cells: [`Total (${t.currency})`, '', '', t.currency, t.opening, t.moneyOut, t.moneyIn, t.closing],
+              role: 'total' as const,
+            })),
+          ],
+        },
+        ...statements,
+      ];
+    },
+  },
 );
+
+// ───────────── Income ─────────────
 
 report(
   '/income',
@@ -576,42 +925,51 @@ report(
       }),
     ),
   }),
-  r.income,
-  (d) => ({
-    headers: [
-      'Reference no.',
-      'Date received',
-      'Project code',
-      'Project',
-      'Received from',
-      'Category',
-      'Account',
-      'Description',
-      'Recorded by',
-      'Currency',
-      'Amount',
-      'Rate (LKR per USD)',
-      'Amount (LKR)',
+  {
+    title: 'Project income',
+    datedBy: (f) => (f.dateBasis === 'paidAt' ? 'posting date' : 'date received'),
+    load: r.income,
+    sheets: (d) => [
+      {
+        name: 'Income',
+        columns: [
+          { header: 'Reference no.', width: 16 },
+          { header: 'Date received', type: 'date' },
+          { header: 'Project code', width: 12 },
+          { header: 'Project', width: 26 },
+          { header: 'Received from', width: 24 },
+          { header: 'Category', width: 20 },
+          { header: 'Account', width: 26 },
+          { header: 'Description', width: 36 },
+          { header: 'Recorded by', width: 20 },
+          { header: 'Currency', width: 9 },
+          { header: 'Amount', type: 'money' },
+          { header: 'Rate (LKR per USD)', type: 'number', width: 12 },
+          { header: 'Amount (LKR)', type: 'money' },
+        ],
+        rows: [
+          ...d.rows.map((x) => ({
+            cells: [
+              x.referenceNo,
+              x.date,
+              x.project,
+              x.projectName,
+              x.receivedFrom,
+              x.category,
+              x.account,
+              x.description,
+              x.submittedBy,
+              x.currency,
+              x.amount,
+              x.exchangeRate,
+              x.amountLkr,
+            ],
+          })),
+          totalRow(13, `Total (${d.totals.count} receipts)`, { 12: d.totals.total }),
+        ],
+      },
     ],
-    rows: [
-      ...d.rows.map((x) => [
-        x.referenceNo,
-        x.date,
-        x.project,
-        x.projectName,
-        x.receivedFrom,
-        x.category,
-        x.account,
-        x.description,
-        x.submittedBy,
-        x.currency,
-        x.amount,
-        x.exchangeRate,
-        x.amountLkr,
-      ]),
-      ['Total', '', '', '', '', '', '', '', '', '', '', '', d.totals.total],
-    ],
-  }),
+  },
 );
 
 const projectLine = z.object({ income: z.string(), spend: z.string(), net: z.string() });
@@ -629,14 +987,28 @@ report(
       }),
     ),
   }),
-  r.projectSummary,
-  (d) => ({
-    headers: ['Project code', 'Project', 'Client', 'Income (LKR)', 'Spend (LKR)', 'Net (LKR)'],
-    rows: [
-      ...d.rows.map((x) => [x.code, x.name, x.client, x.income, x.spend, x.net]),
-      ['Total', '', '', d.totals.income, d.totals.spend, d.totals.net],
+  {
+    title: 'Income vs spend by project',
+    datedBy: () => 'date received for income, expense date for spend',
+    load: r.projectSummary,
+    sheets: (d) => [
+      {
+        name: 'Income vs spend',
+        columns: [
+          { header: 'Project code', width: 14 },
+          { header: 'Project', width: 30 },
+          { header: 'Client', width: 24 },
+          { header: 'Income (LKR)', type: 'money', width: 18 },
+          { header: 'Spend (LKR)', type: 'money', width: 18 },
+          { header: 'Net (LKR)', type: 'money', width: 18 },
+        ],
+        rows: [
+          ...d.rows.map((x) => ({ cells: [x.code, x.name, x.client, x.income, x.spend, x.net] })),
+          totalRow(6, 'Total', { 3: d.totals.income, 4: d.totals.spend, 5: d.totals.net }),
+        ],
+      },
     ],
-  }),
+  },
 );
 
 export const reportsRoutes = m;
