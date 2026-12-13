@@ -96,7 +96,154 @@ export function buildWhere(
   return and.length ? { AND: and } : {};
 }
 
-export async function byUser(f: ReportFilters) {
+/** The filters in words (project code, category and account names), for the heading of an exported report. */
+export async function describeFilters(f: ReportFilters): Promise<string[]> {
+  const [project, category, account] = await Promise.all([
+    f.projectId ? prisma.project.findUnique({ where: { id: f.projectId }, select: { code: true, name: true } }) : null,
+    f.categoryId ? prisma.expenseCategory.findUnique({ where: { id: f.categoryId }, select: { name: true } }) : null,
+    f.bankAccountId
+      ? prisma.bankAccount.findUnique({ where: { id: f.bankAccountId }, select: { name: true, accountNumber: true } })
+      : null,
+  ]);
+  const parts: string[] = [];
+  if (project) parts.push(`Project: ${project.code} ${project.name}`);
+  if (category) parts.push(`Category: ${category.name}`);
+  if (account) parts.push(`Account: ${account.name} (${account.accountNumber})`);
+  if (f.paymentSource) parts.push(`Paid from: ${f.paymentSource === 'USER_ACCOUNT' ? 'office accounts' : 'company accounts'}`);
+  if (f.scope) parts.push(`Charged to: ${f.scope === 'PROJECT' ? 'a project' : 'general'}`);
+  if (f.accountType) parts.push(`Accounts: ${f.accountType === 'USER' ? 'office' : 'company'}`);
+  return parts.length ? [parts.join(' · ')] : [];
+}
+
+// ───────────── Breakdown (one row per expense under each total) ─────────────
+
+/** One expense (or, for category and project totals, the part of a split expense on that line). */
+export interface SpendItem {
+  id: string;
+  referenceNo: string | null;
+  expenseDate: string;
+  approvedAt: Date | null;
+  paidAt: Date | null;
+  payeeName: string;
+  description: string;
+  submittedBy: string;
+  /** Project code(s) */
+  project: string | null;
+  category: string;
+  requestType: string;
+  status: ExpenseStatus;
+  currency: string;
+  /** In the request currency (the line's share for a split expense) */
+  amount: string;
+  amountLkr: string;
+  /** Only a part of a request split over several projects or categories */
+  split: boolean;
+}
+
+export interface BreakdownOptions {
+  /** Add each expense under its total. */
+  items?: boolean;
+}
+
+const byDateThenRef = (a: SpendItem, b: SpendItem) =>
+  a.expenseDate.localeCompare(b.expenseDate) || (a.referenceNo ?? '').localeCompare(b.referenceNo ?? '');
+
+function groupItems<T extends SpendItem>(entries: { key: string; item: T }[]): Map<string, T[]> {
+  const map = new Map<string, T[]>();
+  for (const { key, item } of entries) map.set(key, [...(map.get(key) ?? []), item]);
+  for (const list of map.values()) list.sort(byDateThenRef);
+  return map;
+}
+
+/** The matching request lines, one item each, with the key of the category or project they count under. */
+async function spendLineItems(f: ReportFilters) {
+  const lines = await prisma.expenseLine.findMany({
+    where: lineWhere(f, buildWhere(f, SPEND_STATUSES, true)),
+    include: {
+      project: { select: { code: true } },
+      category: { select: { name: true, parentId: true } },
+      expense: {
+        select: {
+          id: true,
+          referenceNo: true,
+          expenseDate: true,
+          approvedAt: true,
+          paidAt: true,
+          payeeName: true,
+          description: true,
+          submittedById: true,
+          requestType: true,
+          status: true,
+          currency: true,
+          _count: { select: { lines: true } },
+        },
+      },
+    },
+  });
+  const names = await submitterNames(lines.map((l) => l.expense.submittedById));
+  return lines.map((l) => {
+    const e = l.expense;
+    return {
+      projectId: l.projectId,
+      categoryId: l.categoryId,
+      topCategoryId: l.category.parentId ?? l.categoryId,
+      item: {
+        id: e.id,
+        referenceNo: e.referenceNo,
+        expenseDate: e.expenseDate.toISOString().slice(0, 10),
+        approvedAt: e.approvedAt,
+        paidAt: e.paidAt,
+        payeeName: e.payeeName,
+        description: l.note ? `${e.description} · ${l.note}` : e.description,
+        submittedBy: names.get(e.submittedById) ?? 'Unknown',
+        project: l.project?.code ?? null,
+        category: l.category.name,
+        requestType: e.requestType,
+        status: e.status,
+        currency: e.currency,
+        amount: l.amount.toFixed(2),
+        amountLkr: l.amountLkr.toFixed(2),
+        split: e._count.lines > 1,
+      } satisfies SpendItem,
+    };
+  });
+}
+
+/** Whole requests matching the filters, one item each (for the per-person and per-status totals). */
+async function spendExpenseItems(where: Prisma.ExpenseWhereInput) {
+  const rows = await prisma.expense.findMany({
+    where,
+    include: {
+      project: { select: { code: true } },
+      category: { select: { name: true } },
+      lines: lineLabelInclude,
+    },
+  });
+  const names = await submitterNames(rows.map((r) => r.submittedById));
+  return rows.map((r) => ({
+    submittedById: r.submittedById,
+    status: r.status,
+    item: {
+      id: r.id,
+      referenceNo: r.referenceNo,
+      expenseDate: r.expenseDate.toISOString().slice(0, 10),
+      approvedAt: r.approvedAt,
+      paidAt: r.paidAt,
+      payeeName: r.payeeName,
+      description: r.description,
+      submittedBy: names.get(r.submittedById) ?? 'Unknown',
+      ...lineLabels(r.lines, r),
+      requestType: r.requestType,
+      status: r.status,
+      currency: r.currency,
+      amount: r.amount.toFixed(2),
+      amountLkr: r.amountLkr.toFixed(2),
+      split: r.lines.length > 1,
+    } satisfies SpendItem,
+  }));
+}
+
+export async function byUser(f: ReportFilters, opts: BreakdownOptions = {}) {
   const groups = await prisma.expense.groupBy({
     by: ['submittedById'],
     where: buildWhere(f, SPEND_STATUSES, true),
@@ -108,6 +255,14 @@ export async function byUser(f: ReportFilters) {
     select: { id: true, fullName: true, username: true },
   });
   const map = new Map(users.map((u) => [u.id, u]));
+  const items = opts.items
+    ? groupItems(
+        (await spendExpenseItems(buildWhere(f, SPEND_STATUSES, true))).map((x) => ({
+          key: x.submittedById,
+          item: x.item,
+        })),
+      )
+    : null;
   return groups
     .map((g) => ({
       userId: g.submittedById,
@@ -115,6 +270,7 @@ export async function byUser(f: ReportFilters) {
       username: map.get(g.submittedById)?.username ?? '',
       count: g._count._all,
       total: money(g._sum.amountLkr),
+      ...(items ? { items: items.get(g.submittedById) ?? [] } : {}),
     }))
     .sort((a, b) => Number(b.total) - Number(a.total));
 }
@@ -133,7 +289,7 @@ function lineWhere(f: ReportFilters, expense: Prisma.ExpenseWhereInput): Prisma.
 }
 
 /** Spend by project, from the request lines (a split expense is shared out over its projects). */
-export async function byProject(f: ReportFilters) {
+export async function byProject(f: ReportFilters, opts: BreakdownOptions = {}) {
   // Grouped per request too, so "count" is the number of requests (not lines) on the project.
   const groups = await prisma.expenseLine.groupBy({
     by: ['projectId', 'expenseId'],
@@ -151,6 +307,9 @@ export async function byProject(f: ReportFilters) {
     select: { id: true, code: true, name: true, client: true },
   });
   const map = new Map(projects.map((p) => [p.id, p]));
+  const items = opts.items
+    ? groupItems((await spendLineItems(f)).map((x) => ({ key: x.projectId ?? '', item: x.item })))
+    : null;
   return [...totals.entries()]
     .map(([projectId, t]) => {
       const p = projectId ? map.get(projectId) : null;
@@ -161,13 +320,14 @@ export async function byProject(f: ReportFilters) {
         client: p?.client ?? null,
         count: t.count,
         total: money(t.total),
+        ...(items ? { items: items.get(projectId ?? '') ?? [] } : {}),
       };
     })
     .sort((a, b) => Number(b.total) - Number(a.total));
 }
 
 /** Category totals with sub-categories rolled up into their parent, from the request lines. */
-export async function byCategory(f: ReportFilters) {
+export async function byCategory(f: ReportFilters, opts: BreakdownOptions = {}) {
   // Grouped per request too, so counts are requests (not lines).
   const groups = await prisma.expenseLine.groupBy({
     by: ['categoryId', 'expenseId'],
@@ -215,6 +375,10 @@ export async function byCategory(f: ReportFilters) {
       node.children.set(c.id, { ...child, count: child.count + 1, total: child.total.plus(sum) });
     }
   }
+  // Each line under its top-level category; the item's category is the sub-category it was booked to.
+  const items = opts.items
+    ? groupItems((await spendLineItems(f)).map((x) => ({ key: x.topCategoryId, item: x.item })))
+    : null;
   return [...top.values()]
     .map((n) => ({
       categoryId: n.categoryId,
@@ -225,18 +389,28 @@ export async function byCategory(f: ReportFilters) {
       children: [...n.children.values()]
         .map((ch) => ({ ...ch, total: money(ch.total) }))
         .sort((a, b) => Number(b.total) - Number(a.total)),
+      ...(items ? { items: items.get(n.categoryId) ?? [] } : {}),
     }))
     .sort((a, b) => Number(b.total) - Number(a.total));
 }
 
-export async function byStatus(f: ReportFilters) {
+export async function byStatus(f: ReportFilters, opts: BreakdownOptions = {}) {
+  const where = buildWhere({ ...f, status: undefined }, undefined, true);
   const groups = await prisma.expense.groupBy({
     by: ['status'],
-    where: buildWhere({ ...f, status: undefined }, undefined, true),
+    where,
     _count: { _all: true },
     _sum: { amountLkr: true },
   });
-  return groups.map((g) => ({ status: g.status, count: g._count._all, total: money(g._sum.amountLkr) }));
+  const items = opts.items
+    ? groupItems((await spendExpenseItems(where)).map((x) => ({ key: x.status, item: x.item })))
+    : null;
+  return groups.map((g) => ({
+    status: g.status,
+    count: g._count._all,
+    total: money(g._sum.amountLkr),
+    ...(items ? { items: items.get(g.status) ?? [] } : {}),
+  }));
 }
 
 function stats(hours: number[]) {
@@ -621,8 +795,11 @@ export async function accountBalances(f: ReportFilters) {
     submittedBy: string;
     slipOrTxnNo: string | null;
     amount: string;
+    /** The account's balance after this movement, in its currency */
+    balance: string;
   };
-  const rows: Row[] = [];
+  /** When the movement happened, to order movements of the same day. */
+  const rows: (Row & { at: number })[] = [];
 
   for (const e of expenses) {
     // Each leg is in the currency of its account: the request's own account uses the LKR value
@@ -634,12 +811,15 @@ export async function accountBalances(f: ReportFilters) {
       amount: Prisma.Decimal;
       slip: string | null;
       part?: boolean;
+      /** Timestamp, to order movements of the same day */
+      at: number;
     }[] = [];
+    const postedAt = (e.paidAt ?? e.createdAt).getTime();
     const lastSlip = e.payments.at(-1)?.slipOrTxnNo ?? null;
     if (e.requestType === 'TRANSFER') {
       const day = e.expenseDate.toISOString().slice(0, 10);
       if (e.fromAccountId && byId.has(e.fromAccountId))
-        legs.push({ accountId: e.fromAccountId, kind: 'TRANSFER_OUT', day, amount: e.amount, slip: null });
+        legs.push({ accountId: e.fromAccountId, kind: 'TRANSFER_OUT', day, amount: e.amount, slip: null, at: postedAt });
       if (e.bankAccountId && byId.has(e.bankAccountId))
         legs.push({
           accountId: e.bankAccountId,
@@ -647,6 +827,7 @@ export async function accountBalances(f: ReportFilters) {
           day,
           amount: e.toAmount ?? e.amount,
           slip: null,
+          at: postedAt,
         });
     } else if (e.requestType !== 'EXPENSE' && e.bankAccountId && byId.has(e.bankAccountId)) {
       const amount = byId.get(e.bankAccountId)!.currency === BASE_CURRENCY ? e.amountLkr : e.amount;
@@ -658,6 +839,7 @@ export async function accountBalances(f: ReportFilters) {
           day: e.expenseDate.toISOString().slice(0, 10),
           amount,
           slip: null,
+          at: postedAt,
         });
       } else {
         legs.push({
@@ -666,6 +848,7 @@ export async function accountBalances(f: ReportFilters) {
           day: colomboDay(e.payments.at(-1)?.paidAt ?? e.paidAt ?? e.expenseDate),
           amount,
           slip: lastSlip,
+          at: (e.payments.at(-1)?.paidAt ?? e.paidAt ?? e.createdAt).getTime(),
         });
       }
     }
@@ -678,6 +861,7 @@ export async function accountBalances(f: ReportFilters) {
         amount: p.amount,
         slip: p.slipOrTxnNo,
         part: isPartPayment(p, e),
+        at: p.paidAt.getTime(),
       });
     }
 
@@ -718,12 +902,11 @@ export async function accountBalances(f: ReportFilters) {
         submittedBy: names.get(e.submittedById) ?? 'Unknown',
         slipOrTxnNo: leg.slip,
         amount: leg.amount.toFixed(2),
+        balance: '',
+        at: leg.at,
       });
     }
   }
-  rows.sort(
-    (a, b) => b.date.localeCompare(a.date) || (b.referenceNo ?? '').localeCompare(a.referenceNo ?? ''),
-  );
 
   // Totals per currency: LKR and USD accounts are never added together.
   const totals = new Map<
@@ -767,6 +950,26 @@ export async function accountBalances(f: ReportFilters) {
       closing: money(t.opening.plus(t.moneyIn).minus(t.moneyOut)),
     };
   };
+  // Statement order: account by account, oldest movement first, each with the balance after it
+  // (starting from the balance at the start of the period).
+  const accountOrder = new Map(accounts.map((a, i) => [a.id, i]));
+  rows.sort(
+    (a, b) =>
+      accountOrder.get(a.accountId)! - accountOrder.get(b.accountId)! ||
+      a.date.localeCompare(b.date) ||
+      a.at - b.at ||
+      (a.referenceNo ?? '').localeCompare(b.referenceNo ?? ''),
+  );
+  const running = new Map(
+    accounts.map((a) => [a.id, a.openingBalance.plus(buckets.get(a.id)!.before)] as const),
+  );
+  const statement: Row[] = rows.map(({ at: _at, ...row }) => {
+    const before = running.get(row.accountId)!;
+    const after = row.direction === 'IN' ? before.plus(row.amount) : before.minus(row.amount);
+    running.set(row.accountId, after);
+    return { ...row, balance: money(after) };
+  });
+
   return {
     /** LKR accounts only */
     totals: totalFor(BASE_CURRENCY),
@@ -775,7 +978,8 @@ export async function accountBalances(f: ReportFilters) {
       .sort((a, b) => (a === BASE_CURRENCY ? -1 : b === BASE_CURRENCY ? 1 : a.localeCompare(b)))
       .map(totalFor),
     accounts: lines,
-    rows,
+    /** Account by account, oldest first, with the running balance */
+    rows: statement,
   };
 }
 
