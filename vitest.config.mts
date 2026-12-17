@@ -2,7 +2,7 @@ import { defineConfig } from 'vitest/config';
 
 /**
  * Tests run against TEST_DATABASE_URL (a separate database; it is wiped between tests).
- * Example: TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/cimes_test
+ * Example: TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/uqms_test
  */
 export default defineConfig({
   test: {

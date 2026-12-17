@@ -103,7 +103,7 @@ export async function sendTestPush(userId: string, endpoint?: string) {
   const own = endpoint ? await prisma.pushSubscription.findUnique({ where: { endpoint }, select: { userId: true } }) : null;
   const results = await sendPush([userId], {
     type: 'push.test',
-    title: 'CIMES test notification',
+    title: 'UQMS test notification',
     body: 'Notifications are working on this device.',
     link: '/m/notifications',
   });
@@ -122,7 +122,7 @@ async function sendEmails(users: { email: string; fullName: string }[], payload:
       const { html, text } = await renderEmail({
         heading: payload.title,
         lines: [`Hello ${u.fullName},`, payload.body, ...(payload.emailLines ?? [])],
-        cta: { label: 'Open in CIMES', url },
+        cta: { label: 'Open in UQMS', url },
       });
       await sendMail({ to: u.email, subject: payload.title, html, text });
     }),

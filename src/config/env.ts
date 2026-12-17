@@ -33,7 +33,7 @@ const envSchema = z
     SMTP_USER: optionalString,
     SMTP_PASS: optionalString,
     RESEND_API_KEY: optionalString,
-    MAIL_FROM: z.string().min(3).default('CIMES <no-reply@example.com>'),
+    MAIL_FROM: z.string().min(3).default('UQMS <no-reply@example.com>'),
     MAIL_REPLY_TO: optionalString,
     VAPID_PUBLIC_KEY: optionalString,
     VAPID_PRIVATE_KEY: optionalString,

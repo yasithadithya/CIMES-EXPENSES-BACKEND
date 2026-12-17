@@ -39,9 +39,9 @@ export function generateOpenApiDocument(): object {
   cached = generator.generateDocument({
     openapi: '3.0.3',
     info: {
-      title: 'CIMES API',
+      title: 'UQMS API',
       version: '1.0.0',
-      description: 'CIMES (PVT) LTD backend — Expense Management (foundation for CIMES Planner).',
+      description: 'UQMS backend — Expense Management.',
     },
     servers: [{ url: '/' }],
   });

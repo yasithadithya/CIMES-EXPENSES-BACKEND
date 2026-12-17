@@ -4,7 +4,7 @@
 POST {{baseUrl}}/auth/login
 Content-Type: application/json
 
-{ "identifier": "admin", "password": "Admin12345" }
+{ "identifier": "admin", "password": "paste-admin-password" }
 
 ###
 @token = {{login.response.body.data.accessToken}}

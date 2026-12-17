@@ -97,7 +97,7 @@ function report<T>(path: string, summary: string, response: ZodTypeAny, o: Repor
         return;
       }
       const sheets = o.sheets(data);
-      const name = `cimes-${path.slice(1)}-${stamp()}`;
+      const name = `uqms-${path.slice(1)}-${stamp()}`;
       if (query.format === 'csv') {
         // One CSV: the sheets one after the other, each under its name.
         const parts = sheets.map((s) => {

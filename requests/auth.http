@@ -5,7 +5,7 @@
 POST {{baseUrl}}/auth/login
 Content-Type: application/json
 
-{ "identifier": "admin", "password": "ChangeMe123" }
+{ "identifier": "admin", "password": "paste-admin-password" }
 
 ###
 @token = {{login.response.body.data.accessToken}}
@@ -19,7 +19,7 @@ POST {{baseUrl}}/auth/change-password
 Authorization: Bearer {{token}}
 Content-Type: application/json
 
-{ "currentPassword": "ChangeMe123", "newPassword": "Admin12345" }
+{ "currentPassword": "paste-temporary-password", "newPassword": "paste-new-password" }
 
 ### Refresh (uses cookie; rotates it)
 POST {{baseUrl}}/auth/refresh
@@ -37,7 +37,7 @@ Content-Type: application/json
 POST {{baseUrl}}/auth/reset-password
 Content-Type: application/json
 
-{ "token": "paste-token-from-email-link", "newPassword": "NewPass123" }
+{ "token": "paste-token-from-email-link", "newPassword": "paste-new-password" }
 
 ### ❌ Validation failure: empty identifier
 POST {{baseUrl}}/auth/login

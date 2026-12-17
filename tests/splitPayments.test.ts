@@ -35,7 +35,7 @@ beforeEach(async () => {
         name: accountNumber,
         bankName: 'COM',
         accountNumber,
-        accountName: 'CIMES',
+        accountName: 'UQMS',
         openingBalance,
         currency,
       },

@@ -78,7 +78,7 @@ describe('step snapshot and progression', () => {
     expect(e.referenceNo).toBeNull();
     e = await expenses.approvalAction(await authFor(f.d1.id), e.id, 'approve', e.version);
     expect(e.status).toBe('APPROVED');
-    expect(e.referenceNo).toMatch(/^CIMES\/\d{2}\/00001$/);
+    expect(e.referenceNo).toMatch(/^UQMS\/\d{2}\/00001$/);
     expect(e.steps.every((s) => s.status === 'APPROVED')).toBe(true);
   });
 

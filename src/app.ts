@@ -28,7 +28,7 @@ import { permissionsRoutes, rolesRoutes } from './modules/roles';
 import { settingsRoutes } from './modules/settings';
 import { usersRoutes } from './modules/users';
 
-/** All module routers, in mount order. New modules (e.g. CIMES Planner) register here. */
+/** All module routers, in mount order. New modules register here. */
 export const moduleRouters: ModuleRouter[] = [
   systemRoutes,
   authRoutes,
@@ -85,7 +85,7 @@ export function createApp(): Express {
 
   // Render probes GET/HEAD / on deploy; answer 200 instead of logging a 404 warning.
   app.get('/', (_req, res) => {
-    res.json({ data: { name: 'CIMES API', status: 'ok' } });
+    res.json({ data: { name: 'UQMS API', status: 'ok' } });
   });
 
   app.use(notFoundHandler);

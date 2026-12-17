@@ -13,7 +13,7 @@ import {
 } from './schemas';
 import * as auth from './service';
 
-export const REFRESH_COOKIE = 'cimes_rt';
+export const REFRESH_COOKIE = 'uqms_rt';
 const COOKIE_PATH = '/api/v1/auth';
 
 function limiter(name: string, windowMinutes: number, limit: number) {

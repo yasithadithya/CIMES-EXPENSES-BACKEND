@@ -69,8 +69,8 @@ async function seedCategories(prisma: PrismaClient): Promise<void> {
 async function seedReferenceFormat(prisma: PrismaClient): Promise<void> {
   const count = await prisma.referenceFormat.count();
   if (count === 0) {
-    await prisma.referenceFormat.create({ data: { name: 'Default', template: 'CIMES/{YY}/{SEQ:5}', priority: 0 } });
-    console.log('✓ Default reference format CIMES/{YY}/{SEQ:5}');
+    await prisma.referenceFormat.create({ data: { name: 'Default', template: 'UQMS/{YY}/{SEQ:5}', priority: 0 } });
+    console.log('✓ Default reference format UQMS/{YY}/{SEQ:5}');
   }
 }
 
@@ -179,7 +179,7 @@ async function seedSettings(prisma: PrismaClient): Promise<void> {
     await prisma.setting.create({
       data: {
         key: 'company',
-        value: { name: 'CIMES (PVT) LTD', address: '', phone: '', email: '', logoUrl: '', defaultCurrency: 'LKR' },
+        value: { name: 'UQMS', address: '', phone: '', email: '', logoUrl: '', defaultCurrency: 'LKR' },
       },
     });
   }

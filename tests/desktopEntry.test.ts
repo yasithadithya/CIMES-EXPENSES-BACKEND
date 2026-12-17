@@ -45,7 +45,7 @@ beforeEach(async () => {
     },
   });
   const company = await prisma.bankAccount.create({
-    data: { type: 'COMPANY', name: 'Main', bankName: 'COM', accountNumber: '999', accountName: 'CIMES' },
+    data: { type: 'COMPANY', name: 'Main', bankName: 'COM', accountNumber: '999', accountName: 'UQMS' },
   });
   await prisma.bankAccountAssignment.create({ data: { accountId: office.id, userId: base.staff.id } });
   f = { ...base, officer, office, office2, company };

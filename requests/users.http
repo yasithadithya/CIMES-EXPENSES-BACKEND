@@ -4,7 +4,7 @@
 POST {{baseUrl}}/auth/login
 Content-Type: application/json
 
-{ "identifier": "admin", "password": "Admin12345" }
+{ "identifier": "admin", "password": "paste-admin-password" }
 
 ###
 @token = {{login.response.body.data.accessToken}}
@@ -31,7 +31,7 @@ Content-Type: application/json
   "phone": "+94 77 123 4567",
   "roleIds": ["{{roles.response.body.data[4].id}}"],
   "passwordMode": "TEMP_PASSWORD",
-  "temporaryPassword": "Temp12345"
+  "temporaryPassword": "paste-temporary-password"
 }
 
 ### Create user with an emailed set-password link
@@ -67,7 +67,7 @@ POST {{baseUrl}}/users/{{createUser.response.body.data.id}}/reset-password
 Authorization: Bearer {{token}}
 Content-Type: application/json
 
-{ "mode": "TEMP_PASSWORD", "temporaryPassword": "Reset12345" }
+{ "mode": "TEMP_PASSWORD", "temporaryPassword": "paste-temporary-password" }
 
 ### ❌ Validation failure: TEMP_PASSWORD without password
 POST {{baseUrl}}/users

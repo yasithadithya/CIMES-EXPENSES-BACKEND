@@ -17,7 +17,7 @@ const ctx: TemplateContext = {
 
 describe('reference templates', () => {
   it('renders the default format', () => {
-    expect(renderReference('CIMES/{YY}/{SEQ:5}', ctx, 42)).toBe('CIMES/27/00042');
+    expect(renderReference('UQMS/{YY}/{SEQ:5}', ctx, 42)).toBe('UQMS/27/00042');
   });
 
   it('renders all tokens using the Colombo date', () => {
@@ -41,15 +41,15 @@ describe('reference templates', () => {
   });
 
   it('scope key excludes the sequence, so sequences reset per year', () => {
-    expect(renderScopeKey('CIMES/{YY}/{SEQ:5}', ctx)).toBe('CIMES/27/{SEQ}');
-    expect(renderScopeKey('CIMES/{YY}/{SEQ:5}', { ...ctx, date: new Date('2026-06-01T00:00:00Z') })).toBe(
-      'CIMES/26/{SEQ}',
+    expect(renderScopeKey('UQMS/{YY}/{SEQ:5}', ctx)).toBe('UQMS/27/{SEQ}');
+    expect(renderScopeKey('UQMS/{YY}/{SEQ:5}', { ...ctx, date: new Date('2026-06-01T00:00:00Z') })).toBe(
+      'UQMS/26/{SEQ}',
     );
   });
 
   it('validates templates', () => {
-    expect(validateTemplate('CIMES/{YY}/{SEQ:5}').ok).toBe(true);
-    expect(validateTemplate('CIMES/{YY}').ok).toBe(false); // no SEQ
+    expect(validateTemplate('UQMS/{YY}/{SEQ:5}').ok).toBe(true);
+    expect(validateTemplate('UQMS/{YY}').ok).toBe(false); // no SEQ
     expect(validateTemplate('{SEQ:3}{SEQ:3}').ok).toBe(false); // SEQ twice
     expect(validateTemplate('A/{FOO}/{SEQ:3}').ok).toBe(false); // unknown token
     expect(validateTemplate('A/{SEQ}').ok).toBe(false); // missing width

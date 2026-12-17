@@ -283,12 +283,12 @@ export async function sendPasswordSetupEmail(user: { email: string; fullName: st
     heading: 'Set your password',
     lines: [
       `Hello ${user.fullName},`,
-      `An account has been created for you on the CIMES Expense Management System. Your username is "${user.username}".`,
+      `An account has been created for you on the UQMS Expense Management System. Your username is "${user.username}".`,
       `Use the button below to set your password. The link is valid for ${SETUP_TOKEN_MINUTES / 60} hours and can be used once.`,
     ],
     cta: { label: 'Set password', url: passwordLink(token) },
   });
-  await sendMail({ to: user.email, subject: 'Set your CIMES password', html, text });
+  await sendMail({ to: user.email, subject: 'Set your UQMS password', html, text });
 }
 
 /** Always resolves (no user enumeration). */
@@ -309,12 +309,12 @@ export async function forgotPassword(identifier: string, client: ClientInfo): Pr
     heading: 'Reset your password',
     lines: [
       `Hello ${user.fullName},`,
-      'We received a request to reset your CIMES password.',
+      'We received a request to reset your UQMS password.',
       `The link below is valid for ${RESET_TOKEN_MINUTES} minutes and can be used once. If you did not request this, you can ignore this email.`,
     ],
     cta: { label: 'Reset password', url: passwordLink(token) },
   });
-  void sendMail({ to: user.email, subject: 'Reset your CIMES password', html, text });
+  void sendMail({ to: user.email, subject: 'Reset your UQMS password', html, text });
 }
 
 export async function resetPassword(token: string, newPassword: string, client: ClientInfo): Promise<void> {

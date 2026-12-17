@@ -111,7 +111,7 @@ function sheetName(name: string, used: Set<string>): string {
 
 export async function buildWorkbook(spec: WorkbookSpec): Promise<Buffer> {
   const wb = new ExcelJS.Workbook();
-  wb.creator = 'CIMES';
+  wb.creator = 'UQMS';
   wb.created = new Date();
   wb.title = spec.title;
   const used = new Set<string>();

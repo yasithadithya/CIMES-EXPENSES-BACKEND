@@ -89,7 +89,7 @@ export async function standardFixture() {
   const category = await prisma.expenseCategory.create({
     data: { code: 'OFC', name: 'Office', appliesTo: 'GENERAL' },
   });
-  await prisma.referenceFormat.create({ data: { name: 'Default', template: 'CIMES/{YY}/{SEQ:5}' } });
+  await prisma.referenceFormat.create({ data: { name: 'Default', template: 'UQMS/{YY}/{SEQ:5}' } });
   await prisma.approvalRule.create({
     data: {
       name: 'Low',

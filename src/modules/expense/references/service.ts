@@ -5,7 +5,7 @@ import { recordAudit, type AuditActor } from '../../audit';
 import { compareKeys } from '../approvals/resolve';
 import { renderReference, renderScopeKey, validateTemplate, type TemplateContext } from './template';
 
-export const DEFAULT_TEMPLATE = 'CIMES/{YY}/{SEQ:5}';
+export const DEFAULT_TEMPLATE = 'UQMS/{YY}/{SEQ:5}';
 
 interface FormatFacts {
   requestType: 'EXPENSE' | 'TOP_UP' | 'ADJUSTMENT' | 'TRANSFER' | 'INCOME';

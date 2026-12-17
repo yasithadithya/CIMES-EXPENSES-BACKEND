@@ -75,7 +75,7 @@ beforeEach(async () => {
     },
   });
   const company = await prisma.bankAccount.create({
-    data: { type: 'COMPANY', name: 'Main', bankName: 'COM', accountNumber: '999', accountName: 'CIMES' },
+    data: { type: 'COMPANY', name: 'Main', bankName: 'COM', accountNumber: '999', accountName: 'UQMS' },
   });
   await prisma.bankAccountAssignment.create({ data: { accountId: office.id, userId: base.staff.id } });
   f = { ...base, office, company, bankCharges, interest };
@@ -397,7 +397,7 @@ describe('USD company accounts and conversion rates', () => {
         name: 'USD',
         bankName: 'COM',
         accountNumber: 'USD-1',
-        accountName: 'CIMES',
+        accountName: 'UQMS',
         currency: 'USD',
         openingBalance,
       },
@@ -725,7 +725,7 @@ describe('transfers between accounts', () => {
         name: 'USD',
         bankName: 'COM',
         accountNumber: 'USD-1',
-        accountName: 'CIMES',
+        accountName: 'UQMS',
         currency: 'USD',
         openingBalance: '1000',
       },

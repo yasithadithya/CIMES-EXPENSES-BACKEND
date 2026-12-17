@@ -4,7 +4,7 @@
 POST {{baseUrl}}/auth/login
 Content-Type: application/json
 
-{ "identifier": "admin", "password": "Admin12345" }
+{ "identifier": "admin", "password": "paste-admin-password" }
 
 ###
 @token = {{login.response.body.data.accessToken}}
@@ -55,7 +55,7 @@ PUT {{baseUrl}}/settings/company
 Authorization: Bearer {{token}}
 Content-Type: application/json
 
-{ "name": "CIMES (PVT) LTD", "address": "Colombo 15", "phone": "+94 11 000 0000", "email": "accounts@example.com", "logoUrl": "", "defaultCurrency": "LKR" }
+{ "name": "UQMS", "address": "Colombo 15", "phone": "+94 11 000 0000", "email": "accounts@example.com", "logoUrl": "", "defaultCurrency": "LKR" }
 
 ### ❌ Validation failure: invalid project code
 POST {{baseUrl}}/projects

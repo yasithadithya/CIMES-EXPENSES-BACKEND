@@ -59,7 +59,7 @@ beforeEach(async () => {
       name: 'Main',
       bankName: 'COM',
       accountNumber: '999',
-      accountName: 'CIMES',
+      accountName: 'UQMS',
       openingBalance: '100000',
     },
   });
@@ -69,7 +69,7 @@ beforeEach(async () => {
       name: 'USD',
       bankName: 'COM',
       accountNumber: 'USD-1',
-      accountName: 'CIMES',
+      accountName: 'UQMS',
       currency: 'USD',
       openingBalance: '1000',
     },

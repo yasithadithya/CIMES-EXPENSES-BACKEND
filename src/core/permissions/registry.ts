@@ -1,6 +1,6 @@
 /**
  * Code-defined permission keys (`module.resource.action`). Synced to the Permission table on startup.
- * New modules (e.g. CIMES Planner) add their keys here.
+ * New modules add their keys here.
  */
 export const PERMISSIONS = {
   'admin.users.view': { label: 'View users', group: 'Administration' },

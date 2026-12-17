@@ -16,7 +16,7 @@ export type CompanySettings = z.infer<typeof companySettingsSchema>;
 const COMPANY_KEY = 'company';
 
 export const DEFAULT_COMPANY: CompanySettings = {
-  name: 'CIMES (PVT) LTD',
+  name: 'UQMS',
   address: '',
   phone: '',
   email: '',

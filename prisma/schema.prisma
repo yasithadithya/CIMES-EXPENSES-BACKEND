@@ -1,4 +1,4 @@
-// CIMES backend schema (modular monolith).
+// UQMS backend schema (modular monolith).
 // Core models (users, RBAC, audit, files, notifications, settings) must not depend on expense models.
 
 generator client {

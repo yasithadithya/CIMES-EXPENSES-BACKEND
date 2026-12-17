@@ -42,7 +42,7 @@ async function main(): Promise<void> {
   // Demo bank accounts (opening balances are placeholders; real ones are set at go-live).
   await prisma.bankAccount.upsert({
     where: { accountNumber: 'DEMO-MAIN-0001' },
-    create: { type: 'COMPANY', name: 'CIMES main account', bankName: 'Commercial Bank', branch: 'Colombo', accountNumber: 'DEMO-MAIN-0001', accountName: 'CIMES (PVT) LTD' },
+    create: { type: 'COMPANY', name: 'UQMS main account', bankName: 'Commercial Bank', branch: 'Colombo', accountNumber: 'DEMO-MAIN-0001', accountName: 'UQMS' },
     update: {},
   });
   const staff = await prisma.user.findUniqueOrThrow({ where: { username: 'demo.staff' } });

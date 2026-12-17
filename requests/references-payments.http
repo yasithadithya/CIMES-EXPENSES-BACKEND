@@ -4,7 +4,7 @@
 POST {{baseUrl}}/auth/login
 Content-Type: application/json
 
-{ "identifier": "admin", "password": "Admin12345" }
+{ "identifier": "admin", "password": "paste-admin-password" }
 
 ###
 @token = {{login.response.body.data.accessToken}}
@@ -25,7 +25,7 @@ POST {{baseUrl}}/reference-formats
 Authorization: Bearer {{token}}
 Content-Type: application/json
 
-{ "name": "Project advances", "template": "CIMES/ADV/{YY}/{SEQ:5}", "requestType": "ADVANCE", "scope": "PROJECT", "categoryId": null, "priority": 0, "isActive": true }
+{ "name": "Project advances", "template": "UQMS/ADV/{YY}/{SEQ:5}", "requestType": "ADVANCE", "scope": "PROJECT", "categoryId": null, "priority": 0, "isActive": true }
 
 ### ❌ Validation failure: {SEQ} twice
 POST {{baseUrl}}/reference-formats

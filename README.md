@@ -1,8 +1,8 @@
-# cimes-api
+# uqms-api
 
-Backend for **CIMES (PVT) LTD** — the Expense Management System and the foundation for CIMES Planner.
+Backend for **UQMS** — the Expense Management System.
 A **modular monolith**: core modules (auth, users, roles/RBAC, audit, files, notifications, settings) have no
-dependency on the expense module; CIMES Planner will be added later as new modules in the same app and database.
+dependency on the expense module, so new modules can be added later in the same app and database.
 
 **Stack:** Node 20+, TypeScript (strict), Express, Zod (validation + OpenAPI via `@asteasolutions/zod-to-openapi`),
 Prisma on PostgreSQL (Supabase, used as plain Postgres), argon2 passwords, JWT access + rotating refresh tokens,
@@ -78,7 +78,7 @@ prisma/   schema, migrations, seed
 tests/    Vitest
 ```
 
-**Adding a module (e.g. CIMES Planner):** add permission keys to `core/permissions/registry.ts`, create
+**Adding a module:** add permission keys to `core/permissions/registry.ts`, create
 `src/modules/<name>/` with `routes.ts` + `index.ts`, register its router in `app.ts` and any event handlers or
 file-owner policies in `bootstrap.ts`. Import other modules only through their `index.ts`.
 
@@ -87,11 +87,11 @@ file-owner policies in `bootstrap.ts`. Import other modules only through their `
 Not deployed yet (hosting to be decided). A production image is provided:
 
 ```bash
-docker build -t cimes-api .
-docker run --env-file .env -p 4000:4000 cimes-api
+docker build -t uqms-api .
+docker run --env-file .env -p 4000:4000 uqms-api
 # before starting a new release:
-docker run --env-file .env cimes-api npx prisma migrate deploy
-docker run --env-file .env cimes-api node dist/prisma/seed.js
+docker run --env-file .env uqms-api npx prisma migrate deploy
+docker run --env-file .env uqms-api node dist/prisma/seed.js
 ```
 
 Production notes: refresh cookie is `Secure` + `HttpOnly` + `SameSite=Lax` scoped to `/api/v1/auth`; CORS is

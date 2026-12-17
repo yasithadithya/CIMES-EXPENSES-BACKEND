@@ -15,7 +15,7 @@ async function main(): Promise<void> {
 
   const app = createApp();
   const server = app.listen(env.PORT, () => {
-    logger.info(`CIMES API listening on http://localhost:${env.PORT} (${env.NODE_ENV})`);
+    logger.info(`UQMS API listening on http://localhost:${env.PORT} (${env.NODE_ENV})`);
   });
   const stopKeepAlive = env.NODE_ENV === 'test' ? undefined : startKeepAlive();
 

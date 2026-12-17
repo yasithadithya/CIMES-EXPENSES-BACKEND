@@ -1,7 +1,7 @@
 {
-  "name": "cimes-api",
+  "name": "uqms-api",
   "version": "1.0.0",
-  "description": "CIMES backend: modular monolith (Expense Management, foundation for CIMES Planner)",
+  "description": "UQMS backend: modular monolith (Expense Management)",
   "scripts": {
     "dev": "tsx watch --env-file-if-exists=.env src/server.ts",
     "build": "tsc -p tsconfig.build.json",

@@ -14,11 +14,11 @@ async function main() {
   const { html, text } = await renderEmail({
     heading: 'Test email',
     lines: [
-      `This is a test from the CIMES Expense Management system, sent with ${mailProvider.toUpperCase()} as ${env.MAIL_FROM}.`,
+      `This is a test from the UQMS Expense Management system, sent with ${mailProvider.toUpperCase()} as ${env.MAIL_FROM}.`,
       'If you can read this, email is working.',
     ],
   });
-  await deliverMail({ to, subject: 'CIMES test email', html, text });
+  await deliverMail({ to, subject: 'UQMS test email', html, text });
   console.log(
     `Sent to ${to} via ${mailProvider}${mailProvider === 'smtp' ? ` (${env.SMTP_HOST}:${env.SMTP_PORT})` : ''}`,
   );
